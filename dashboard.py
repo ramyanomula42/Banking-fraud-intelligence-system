@@ -73,7 +73,7 @@ st.divider()
 @st.cache_data
 def load_data():
 
-    df = pd.read_csv("data/transaction.csv")
+    df = pd.read_csv("transaction.csv")
 
     required_columns = [
         "device_id",
