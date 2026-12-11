@@ -1,7 +1,7 @@
 
 import pandas as pd
 import os
-transaction = pd.read_csv("data/transaction.csv")
+transaction = pd.read_csv("transaction.csv")
 print("\n===== BANKING TRANSACTIONS =====")
 print(transaction)
 print("\n===== FRAUD DETECTION REPORT =====")
