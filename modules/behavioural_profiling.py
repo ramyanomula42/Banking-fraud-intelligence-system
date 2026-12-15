@@ -1,11 +1,17 @@
 
+
 import pandas as pd
 
 
 def build_behavior_profiles(transactions):
 
     if transactions is None or transactions.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), {
+            "total_accounts": 0,
+            "high_risk_accounts": 0,
+            "medium_risk_accounts": 0,
+            "low_risk_accounts": 0
+        }
 
     df = transactions.copy()
 
@@ -17,16 +23,9 @@ def build_behavior_profiles(transactions):
                 "Transactions must contain account_id or customer_id"
             )
 
-    required_columns = ["transaction_amount"]
-
-    missing_columns = [
-        col for col in required_columns
-        if col not in df.columns
-    ]
-
-    if missing_columns:
+    if "transaction_amount" not in df.columns:
         raise ValueError(
-            f"Missing required columns: {missing_columns}"
+            "Missing transaction_amount column"
         )
 
     df["transaction_amount"] = pd.to_numeric(
@@ -34,10 +33,17 @@ def build_behavior_profiles(transactions):
         errors="coerce"
     )
 
-    df = df.dropna(subset=["transaction_amount"])
+    df = df.dropna(
+        subset=["customer_id", "transaction_amount"]
+    )
 
     if df.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), {
+            "total_accounts": 0,
+            "high_risk_accounts": 0,
+            "medium_risk_accounts": 0,
+            "low_risk_accounts": 0
+        }
 
     profiles = df.groupby("customer_id").agg(
         total_transactions=("transaction_amount", "count"),
@@ -69,60 +75,27 @@ def build_behavior_profiles(transactions):
             how="left"
         )
 
-    if "device_id" in df.columns:
-        device_profiles = df.groupby("customer_id").agg(
-            unique_devices=("device_id", "nunique")
-        ).reset_index()
+    optional_columns = {
+        "device_id": "unique_devices",
+        "ip_address": "unique_ip_addresses",
+        "location": "unique_locations",
+        "beneficiary_id": "unique_beneficiaries",
+        "event_type": "unique_event_types"
+    }
 
-        profiles = profiles.merge(
-            device_profiles,
-            on="customer_id",
-            how="left"
-        )
+    for source_column, output_column in optional_columns.items():
+        if source_column in df.columns:
+            counts = df.groupby("customer_id")[source_column].nunique().reset_index()
+            counts.rename(
+                columns={source_column: output_column},
+                inplace=True
+            )
 
-    if "ip_address" in df.columns:
-        ip_profiles = df.groupby("customer_id").agg(
-            unique_ip_addresses=("ip_address", "nunique")
-        ).reset_index()
-
-        profiles = profiles.merge(
-            ip_profiles,
-            on="customer_id",
-            how="left"
-        )
-
-    if "location" in df.columns:
-        location_profiles = df.groupby("customer_id").agg(
-            unique_locations=("location", "nunique")
-        ).reset_index()
-
-        profiles = profiles.merge(
-            location_profiles,
-            on="customer_id",
-            how="left"
-        )
-
-    if "beneficiary_id" in df.columns:
-        beneficiary_profiles = df.groupby("customer_id").agg(
-            unique_beneficiaries=("beneficiary_id", "nunique")
-        ).reset_index()
-
-        profiles = profiles.merge(
-            beneficiary_profiles,
-            on="customer_id",
-            how="left"
-        )
-
-    if "event_type" in df.columns:
-        event_profiles = df.groupby("customer_id").agg(
-            unique_event_types=("event_type", "nunique")
-        ).reset_index()
-
-        profiles = profiles.merge(
-            event_profiles,
-            on="customer_id",
-            how="left"
-        )
+            profiles = profiles.merge(
+                counts,
+                on="customer_id",
+                how="left"
+            )
 
     profiles["transaction_std"] = profiles[
         "transaction_std"
@@ -132,9 +105,10 @@ def build_behavior_profiles(transactions):
         profiles["maximum_amount"] - profiles["average_amount"]
     )
 
-    profiles["high_value_transactions"] = profiles[
-        "maximum_amount"
-    ] > profiles["average_amount"] * 2
+    profiles["high_value_transactions"] = (
+        profiles["maximum_amount"] >
+        profiles["average_amount"] * 2
+    )
 
     profiles["behavior_risk_score"] = 0
 
@@ -143,33 +117,23 @@ def build_behavior_profiles(transactions):
         "behavior_risk_score"
     ] += 30
 
-    if "unique_devices" in profiles.columns:
-        profiles.loc[
-            profiles["unique_devices"] > 2,
-            "behavior_risk_score"
-        ] += 20
+    risk_rules = {
+        "unique_devices": (2, 20),
+        "unique_ip_addresses": (2, 20),
+        "unique_locations": (2, 15),
+        "unique_beneficiaries": (3, 15)
+    }
 
-    if "unique_ip_addresses" in profiles.columns:
-        profiles.loc[
-            profiles["unique_ip_addresses"] > 2,
-            "behavior_risk_score"
-        ] += 20
+    for column, (threshold, points) in risk_rules.items():
+        if column in profiles.columns:
+            profiles.loc[
+                profiles[column] > threshold,
+                "behavior_risk_score"
+            ] += points
 
-    if "unique_locations" in profiles.columns:
-        profiles.loc[
-            profiles["unique_locations"] > 2,
-            "behavior_risk_score"
-        ] += 15
-
-    if "unique_beneficiaries" in profiles.columns:
-        profiles.loc[
-            profiles["unique_beneficiaries"] > 3,
-            "behavior_risk_score"
-        ] += 15
-
-    profiles["behavior_risk_score"] = profiles[
-        "behavior_risk_score"
-    ].clip(0, 100)
+    profiles["behavior_risk_score"] = (
+        profiles["behavior_risk_score"].clip(0, 100)
+    )
 
     profiles["behavior_risk_level"] = pd.cut(
         profiles["behavior_risk_score"],
@@ -177,9 +141,22 @@ def build_behavior_profiles(transactions):
         labels=["Low", "Medium", "High"]
     )
 
-    return profiles
+    insights = {
+        "total_accounts": int(len(profiles)),
+        "high_risk_accounts": int(
+            (profiles["behavior_risk_level"] == "High").sum()
+        ),
+        "medium_risk_accounts": int(
+            (profiles["behavior_risk_level"] == "Medium").sum()
+        ),
+        "low_risk_accounts": int(
+            (profiles["behavior_risk_level"] == "Low").sum()
+        ),
+        "average_risk_score": round(
+            float(profiles["behavior_risk_score"].mean()), 2
+        ),
+        "total_transactions": int(len(df))
+    }
 
-    
+    return profiles, insights
 
-      
-             
