@@ -377,9 +377,6 @@ elif page == "Transaction Analysis":
         st.metric("High-risk records", len(high_rows))
         st.dataframe(high_rows, use_container_width=True)
 
-# =========================================================
-# PAGE 3: MACHINE LEARNING + XAI
-# =========================================================
 elif page == "Machine Learning":
     st.header("Machine Learning Anomaly Detection")
 
