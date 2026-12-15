@@ -1,102 +1,185 @@
+
 import pandas as pd
-import numpy as np
 
 
-def build_behavior_profiles(df):
+def build_behavior_profiles(transactions):
 
-    data = df.copy()
+    if transactions is None or transactions.empty:
+        return pd.DataFrame()
 
-    if data.empty:
-        return pd.DataFrame(), pd.DataFrame()
+    df = transactions.copy()
 
-    if "customer_id" not in data.columns:
-        raise ValueError("customer_id column is missing")
+    if "customer_id" not in df.columns:
+        if "account_id" in df.columns:
+            df["customer_id"] = df["account_id"]
+        else:
+            raise ValueError(
+                "Transactions must contain account_id or customer_id"
+            )
 
-    if "transaction_amount" not in data.columns:
-        raise ValueError("transaction_amount column is missing")
+    required_columns = ["transaction_amount"]
 
-    if "device_id" not in data.columns:
-        data["device_id"] = "Unknown"
+    missing_columns = [
+        col for col in required_columns
+        if col not in df.columns
+    ]
 
-    if "timestamp" not in data.columns:
-        data["timestamp"] = pd.NaT
+    if missing_columns:
+        raise ValueError(
+            f"Missing required columns: {missing_columns}"
+        )
 
-    if "event_type" not in data.columns:
-        data["event_type"] = "Unknown"
-
-    data["transaction_amount"] = pd.to_numeric(
-        data["transaction_amount"],
-        errors="coerce"
-    ).fillna(0)
-
-    data["timestamp"] = pd.to_datetime(
-        data["timestamp"],
+    df["transaction_amount"] = pd.to_numeric(
+        df["transaction_amount"],
         errors="coerce"
     )
 
-    profiles = []
+    df = df.dropna(subset=["transaction_amount"])
 
-    for customer, group in data.groupby("customer_id"):
+    if df.empty:
+        return pd.DataFrame()
 
-        average_amount = group["transaction_amount"].mean()
-        maximum_amount = group["transaction_amount"].max()
-        transaction_count = len(group)
+    profiles = df.groupby("customer_id").agg(
+        total_transactions=("transaction_amount", "count"),
+        total_amount=("transaction_amount", "sum"),
+        average_amount=("transaction_amount", "mean"),
+        median_amount=("transaction_amount", "median"),
+        maximum_amount=("transaction_amount", "max"),
+        minimum_amount=("transaction_amount", "min"),
+        transaction_std=("transaction_amount", "std")
+    ).reset_index()
 
-        known_devices = group["device_id"].dropna().unique().tolist()
+    if "timestamp" in df.columns:
+        df["timestamp"] = pd.to_datetime(
+            df["timestamp"],
+            errors="coerce"
+        )
 
-        profiles.append({
-            "customer_id": customer,
-            "total_transactions": transaction_count,
-            "average_transaction": round(average_amount, 2),
-            "maximum_transaction": round(maximum_amount, 2),
-            "known_devices": known_devices,
-            "device_count": len(known_devices),
-            "last_transaction": group["timestamp"].max()
-        })
+        df["transaction_hour"] = df["timestamp"].dt.hour
+        df["transaction_date"] = df["timestamp"].dt.date
 
-    customer_profiles = pd.DataFrame(profiles)
+        time_profiles = df.groupby("customer_id").agg(
+            average_transaction_hour=("transaction_hour", "mean"),
+            unique_transaction_days=("transaction_date", "nunique")
+        ).reset_index()
 
-    data["behaviour_score"] = 0
+        profiles = profiles.merge(
+            time_profiles,
+            on="customer_id",
+            how="left"
+        )
 
-    for customer, group in data.groupby("customer_id"):
+    if "device_id" in df.columns:
+        device_profiles = df.groupby("customer_id").agg(
+            unique_devices=("device_id", "nunique")
+        ).reset_index()
 
-        average = group["transaction_amount"].mean()
-        std = group["transaction_amount"].std()
+        profiles = profiles.merge(
+            device_profiles,
+            on="customer_id",
+            how="left"
+        )
 
-        if pd.isna(std) or std == 0:
-            std = max(average * 0.5, 1)
+    if "ip_address" in df.columns:
+        ip_profiles = df.groupby("customer_id").agg(
+            unique_ip_addresses=("ip_address", "nunique")
+        ).reset_index()
 
-        for index in group.index:
+        profiles = profiles.merge(
+            ip_profiles,
+            on="customer_id",
+            how="left"
+        )
 
-            score = 0
+    if "location" in df.columns:
+        location_profiles = df.groupby("customer_id").agg(
+            unique_locations=("location", "nunique")
+        ).reset_index()
 
-            amount = data.loc[index, "transaction_amount"]
+        profiles = profiles.merge(
+            location_profiles,
+            on="customer_id",
+            how="left"
+        )
 
-            if amount > average + (2 * std):
-                score += 40
+    if "beneficiary_id" in df.columns:
+        beneficiary_profiles = df.groupby("customer_id").agg(
+            unique_beneficiaries=("beneficiary_id", "nunique")
+        ).reset_index()
 
-            device = data.loc[index, "device_id"]
+        profiles = profiles.merge(
+            beneficiary_profiles,
+            on="customer_id",
+            how="left"
+        )
 
-            previous_devices = group.loc[
-                group.index < index,
-                "device_id"
-            ].dropna().unique()
+    if "event_type" in df.columns:
+        event_profiles = df.groupby("customer_id").agg(
+            unique_event_types=("event_type", "nunique")
+        ).reset_index()
 
-            if len(previous_devices) > 0 and device not in previous_devices:
-                score += 30
+        profiles = profiles.merge(
+            event_profiles,
+            on="customer_id",
+            how="left"
+        )
 
-            event = data.loc[index, "event_type"]
+    profiles["transaction_std"] = profiles[
+        "transaction_std"
+    ].fillna(0)
 
-            if event in ["PASSWORD_RESET", "BENEFICIARY_ADD"]:
-                score += 20
-
-            data.loc[index, "behaviour_score"] = min(score, 100)
-
-    data["behaviour_level"] = data["behaviour_score"].apply(
-        lambda score:
-        "High" if score >= 60
-        else "Medium" if score >= 30
-        else "Low"
+    profiles["amount_deviation"] = (
+        profiles["maximum_amount"] - profiles["average_amount"]
     )
 
-    return data, customer_profiles
+    profiles["high_value_transactions"] = profiles[
+        "maximum_amount"
+    ] > profiles["average_amount"] * 2
+
+    profiles["behavior_risk_score"] = 0
+
+    profiles.loc[
+        profiles["high_value_transactions"],
+        "behavior_risk_score"
+    ] += 30
+
+    if "unique_devices" in profiles.columns:
+        profiles.loc[
+            profiles["unique_devices"] > 2,
+            "behavior_risk_score"
+        ] += 20
+
+    if "unique_ip_addresses" in profiles.columns:
+        profiles.loc[
+            profiles["unique_ip_addresses"] > 2,
+            "behavior_risk_score"
+        ] += 20
+
+    if "unique_locations" in profiles.columns:
+        profiles.loc[
+            profiles["unique_locations"] > 2,
+            "behavior_risk_score"
+        ] += 15
+
+    if "unique_beneficiaries" in profiles.columns:
+        profiles.loc[
+            profiles["unique_beneficiaries"] > 3,
+            "behavior_risk_score"
+        ] += 15
+
+    profiles["behavior_risk_score"] = profiles[
+        "behavior_risk_score"
+    ].clip(0, 100)
+
+    profiles["behavior_risk_level"] = pd.cut(
+        profiles["behavior_risk_score"],
+        bins=[-1, 30, 60, 100],
+        labels=["Low", "Medium", "High"]
+    )
+
+    return profiles
+
+    
+
+      
+             
