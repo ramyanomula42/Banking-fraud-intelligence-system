@@ -1,19 +1,29 @@
 
 
-import pandas as pd
 
+import pandas as pd
 
 def build_behavior_profiles(transactions):
 
-    if transactions is None or transactions.empty:
-        return pd.DataFrame(), {
-            "total_accounts": 0,
-            "high_risk_accounts": 0,
-            "medium_risk_accounts": 0,
-            "low_risk_accounts": 0
-        }
+    empty_insights = {
+        "total_accounts": 0,
+        "high_risk_accounts": 0,
+        "medium_risk_accounts": 0,
+        "low_risk_accounts": 0,
+        "average_risk_score": 0,
+        "total_transactions": 0
+    }
+
+    if transactions is None or not isinstance(transactions, pd.DataFrame) or transactions.empty:
+        return pd.DataFrame(), empty_insights.copy()
 
     df = transactions.copy()
+
+    df.columns = (
+        df.columns.astype(str)
+        .str.strip()
+        .str.lower()
+    )
 
     if "customer_id" not in df.columns:
         if "account_id" in df.columns:
@@ -24,9 +34,9 @@ def build_behavior_profiles(transactions):
             )
 
     if "transaction_amount" not in df.columns:
-        raise ValueError(
-            "Missing transaction_amount column"
-        )
+        raise ValueError("Missing transaction_amount column")
+
+    df["customer_id"] = df["customer_id"].astype(str).str.strip()
 
     df["transaction_amount"] = pd.to_numeric(
         df["transaction_amount"],
@@ -37,13 +47,10 @@ def build_behavior_profiles(transactions):
         subset=["customer_id", "transaction_amount"]
     )
 
+    df = df[df["customer_id"] != ""]
+
     if df.empty:
-        return pd.DataFrame(), {
-            "total_accounts": 0,
-            "high_risk_accounts": 0,
-            "medium_risk_accounts": 0,
-            "low_risk_accounts": 0
-        }
+        return pd.DataFrame(), empty_insights.copy()
 
     profiles = df.groupby("customer_id").agg(
         total_transactions=("transaction_amount", "count"),
@@ -84,11 +91,13 @@ def build_behavior_profiles(transactions):
     }
 
     for source_column, output_column in optional_columns.items():
+
         if source_column in df.columns:
-            counts = df.groupby("customer_id")[source_column].nunique().reset_index()
-            counts.rename(
-                columns={source_column: output_column},
-                inplace=True
+
+            counts = (
+                df.groupby("customer_id")[source_column]
+                .nunique()
+                .reset_index(name=output_column)
             )
 
             profiles = profiles.merge(
@@ -97,12 +106,13 @@ def build_behavior_profiles(transactions):
                 how="left"
             )
 
-    profiles["transaction_std"] = profiles[
-        "transaction_std"
-    ].fillna(0)
+    profiles["transaction_std"] = (
+        profiles["transaction_std"].fillna(0)
+    )
 
     profiles["amount_deviation"] = (
-        profiles["maximum_amount"] - profiles["average_amount"]
+        profiles["maximum_amount"] -
+        profiles["average_amount"]
     )
 
     profiles["high_value_transactions"] = (
@@ -125,7 +135,9 @@ def build_behavior_profiles(transactions):
     }
 
     for column, (threshold, points) in risk_rules.items():
+
         if column in profiles.columns:
+
             profiles.loc[
                 profiles[column] > threshold,
                 "behavior_risk_score"
@@ -159,4 +171,3 @@ def build_behavior_profiles(transactions):
     }
 
     return profiles, insights
-
