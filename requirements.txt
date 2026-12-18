@@ -1,5 +1,6 @@
-streamlit
+streamlit>=1.50
 pandas
 numpy
 scikit-learn
 networkx
+plotly
