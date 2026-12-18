@@ -1,5 +1,12 @@
+import hashlib
 import hmac
 import html as _html
+import json
+import secrets
+import time
+import zlib
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -7,12 +14,75 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-st.set_page_config(page_title="FraudShield AI", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="FraudNexa", page_icon="🛡️", layout="wide")
 ss = st.session_state
 ss.setdefault("dark", False)
 ss.setdefault("beginner", True)
 ss.setdefault("decisions", {})
+ss.setdefault("coach", {})
+ss.setdefault("lang", "English")
+ss.setdefault("user", "admin")
 DARK = ss.dark
+
+# ------------------------------------------------------------------ language support
+TAGLINE = "Detect. Connect. Protect."
+LANGS = {"English": "en", "हिन्दी": "hi", "తెలుగు": "te", "தமிழ்": "ta"}
+_KEYS = ["Home", "Monitor", "Protect", "Customers", "Investigate", "AI & Analytics", "Reports", "Account",
+         "Command Centre", "Live Alerts", "All Transactions", "Fraud Map", "Customer Risk Ranking",
+         "Customer Behaviour", "AI Assistant", "Case Management", "Connections", "Devices & IPs",
+         "Model Performance", "Risk Trends", "What-If Simulator", "Reports & Export", "Fraud Forecast",
+         "Scam Call Guard", "My Security", "Dark mode", "Show help tips", "Log out", "Language", "Username",
+         "Password", "Sign in", "Fingerprint", "Hello, Fraud Investigator! 👋",
+         "A simple view of what is happening and what needs you", "Fraud Weather Forecast",
+         "Which regions and fraud types may spike tomorrow", "Coached Scam Detection",
+         "Spot customers who are being guided by a scammer on a call", "Pause transfer & call back",
+         "Customer may be under pressure", "Protect your account with fingerprint sign-in",
+         "Tomorrow's fraud weather", "Release transfer", "Escalate"]
+_TR = {
+    "hi": ["होम", "निगरानी", "सुरक्षा", "ग्राहक", "जांच", "AI और विश्लेषण", "रिपोर्ट", "खाता",
+           "कमांड सेंटर", "लाइव अलर्ट", "सभी लेन-देन", "फ्रॉड नक्शा", "ग्राहक जोखिम रैंकिंग", "ग्राहक व्यवहार",
+           "AI सहायक", "केस प्रबंधन", "कनेक्शन", "डिवाइस और IP", "मॉडल प्रदर्शन", "जोखिम रुझान",
+           "व्हाट-इफ़ सिम्युलेटर", "रिपोर्ट और एक्सपोर्ट", "फ्रॉड पूर्वानुमान", "स्कैम कॉल गार्ड", "मेरी सुरक्षा",
+           "डार्क मोड", "मदद के सुझाव दिखाएँ", "लॉग आउट", "भाषा", "उपयोगकर्ता नाम", "पासवर्ड", "साइन इन",
+           "फ़िंगरप्रिंट", "नमस्ते, फ्रॉड इन्वेस्टिगेटर! 👋", "क्या हो रहा है और किस पर ध्यान चाहिए — एक सरल नज़र",
+           "फ्रॉड मौसम पूर्वानुमान", "कल किन क्षेत्रों और फ्रॉड प्रकारों में उछाल आ सकता है", "कोचिंग स्कैम की पहचान",
+           "उन ग्राहकों को पहचानें जिन्हें कॉल पर ठग निर्देश दे रहा है", "ट्रांसफर रोकें और कॉल-बैक करें",
+           "ग्राहक दबाव में हो सकता है", "फ़िंगरप्रिंट साइन-इन से अपना खाता सुरक्षित करें",
+           "कल का फ्रॉड मौसम", "ट्रांसफर जारी करें", "आगे भेजें"],
+    "te": ["హోమ్", "పర్యవేక్షణ", "రక్షణ", "కస్టమర్లు", "దర్యాప్తు", "AI & విశ్లేషణ", "నివేదికలు", "ఖాతా",
+           "కమాండ్ సెంటర్", "లైవ్ అలర్ట్‌లు", "అన్ని లావాదేవీలు", "మోసం మ్యాప్", "కస్టమర్ రిస్క్ ర్యాంకింగ్",
+           "కస్టమర్ ప్రవర్తన", "AI సహాయకుడు", "కేస్ నిర్వహణ", "కనెక్షన్లు", "పరికరాలు & IPలు", "మోడల్ పనితీరు",
+           "రిస్క్ ట్రెండ్లు", "వాట్-ఇఫ్ సిమ్యులేటర్", "నివేదికలు & ఎగుమతి", "మోసం సూచన", "స్కామ్ కాల్ గార్డ్",
+           "నా భద్రత", "డార్క్ మోడ్", "సహాయ చిట్కాలు చూపు", "లాగ్ అవుట్", "భాష", "వినియోగదారు పేరు",
+           "పాస్‌వర్డ్", "సైన్ ఇన్", "వేలిముద్ర", "నమస్కారం, ఫ్రాడ్ ఇన్వెస్టిగేటర్! 👋",
+           "ఏం జరుగుతోంది, మీ దృష్టి ఎక్కడ అవసరం — సులభంగా", "మోసం వాతావరణ సూచన",
+           "రేపు ఏ ప్రాంతాల్లో, ఏ రకాల మోసాలు పెరగవచ్చు", "శిక్షణతో జరిగే స్కామ్ గుర్తింపు",
+           "ఫోన్ కాల్‌లో మోసగాడు నడిపిస్తున్న కస్టమర్లను గుర్తించండి", "బదిలీ ఆపి తిరిగి కాల్ చేయండి",
+           "కస్టమర్ ఒత్తిడిలో ఉండవచ్చు", "వేలిముద్ర సైన్-ఇన్‌తో మీ ఖాతాను రక్షించుకోండి",
+           "రేపటి మోసం వాతావరణం", "బదిలీని విడుదల చేయండి", "పైకి పంపండి"],
+    "ta": ["முகப்பு", "கண்காணிப்பு", "பாதுகாப்பு", "வாடிக்கையாளர்கள்", "விசாரணை", "AI & பகுப்பாய்வு",
+           "அறிக்கைகள்", "கணக்கு", "கட்டுப்பாட்டு மையம்", "நேரலை எச்சரிக்கைகள்", "அனைத்து பரிவர்த்தனைகள்",
+           "மோசடி வரைபடம்", "வாடிக்கையாளர் அபாய தரவரிசை", "வாடிக்கையாளர் நடத்தை", "AI உதவியாளர்",
+           "வழக்கு மேலாண்மை", "இணைப்புகள்", "சாதனங்கள் & IPகள்", "மாடல் செயல்திறன்", "அபாய போக்குகள்",
+           "வாட்-இஃப் சிமுலேட்டர்", "அறிக்கைகள் & ஏற்றுமதி", "மோசடி முன்னறிவிப்பு", "ஸ்கேம் அழைப்பு காவலர்",
+           "எனது பாதுகாப்பு", "இருண்ட பயன்முறை", "உதவி குறிப்புகளைக் காட்டு", "வெளியேறு", "மொழி", "பயனர் பெயர்",
+           "கடவுச்சொல்", "உள்நுழை", "கைரேகை", "வணக்கம், மோசடி விசாரணையாளரே! 👋",
+           "என்ன நடக்கிறது, எதற்கு கவனம் தேவை — எளிய பார்வை", "மோசடி வானிலை முன்னறிவிப்பு",
+           "நாளை எந்தப் பகுதிகளில், எந்த வகை மோசடிகள் அதிகரிக்கலாம்", "வழிநடத்தப்படும் ஸ்கேம் கண்டறிதல்",
+           "அழைப்பில் மோசடிக்காரர் வழிநடத்தும் வாடிக்கையாளர்களைக் கண்டறியவும்",
+           "பரிமாற்றத்தை நிறுத்தி திரும்ப அழைக்கவும்", "வாடிக்கையாளர் அழுத்தத்தில் இருக்கலாம்",
+           "கைரேகை உள்நுழைவு மூலம் உங்கள் கணக்கைப் பாதுகாக்கவும்", "நாளைய மோசடி வானிலை",
+           "பரிமாற்றத்தை விடுவிக்கவும்", "மேலே அனுப்பவும்"],
+}
+TR = {k: dict(zip(_KEYS, v)) for k, v in _TR.items()}
+for _k, _v in _TR.items():
+    assert len(_v) == len(_KEYS), _k
+
+
+def t(text):
+    """Translate a UI label into the chosen language (falls back to English)."""
+    return TR.get(LANGS.get(ss.get("lang", "English"), "en"), {}).get(text, text)
+
 
 PURPLE, RED, GREEN, AMBER, BLUE = "#6C4DFF", "#F04864", "#17B26A", "#F5A524", "#3B82F6"
 LIGHT_P = dict(bg1="#F5F7FF", bg2="#FFFFFF", card="#FFFFFF", card2="#F3F4FF", line="#E3E6FA", ink="#1F2352",
@@ -30,8 +100,10 @@ CSS = """
 .block-container {padding-top:1.3rem; max-width:1500px;}
 header[data-testid="stHeader"] {background: transparent;} #MainMenu, footer {visibility:hidden;}
 [data-testid="stSidebar"] {background: var(--side); border-right:1px solid var(--line);}
-[data-testid="stSidebarNav"]::before {content:"🛡️  FraudShield AI"; display:block; font-weight:800; font-size:1.25rem;
-  padding:6px 16px 10px; color: var(--ink);}
+[data-testid="stSidebarNav"]::before {content:"🛡️  FraudNexa"; display:block; font-weight:800; font-size:1.3rem;
+  padding:6px 16px 0; color: var(--ink);}
+[data-testid="stSidebarNavItems"]::before {content:"Detect. Connect. Protect."; display:block; font-size:.78rem;
+  font-weight:600; letter-spacing:.08em; color:#6C4DFF; padding:0 8px 12px;}
 [data-testid="stNavSectionHeader"] {color: var(--mute) !important; font-weight:700; font-size:.7rem;
   letter-spacing:.07em; text-transform:uppercase;}
 [data-testid="stSidebarNavLink"] {border-radius:12px; margin-bottom:2px;}
@@ -79,6 +151,15 @@ button[kind="primary"] p, button[kind="primaryFormSubmit"] p {color:#fff !import
 .node div {width:58px; height:58px; border-radius:50%; margin:0 auto 6px; display:flex; align-items:center;
   justify-content:center; font-size:1.5rem; background: var(--card2); border:2px solid #6C4DFF;}
 .arrow {color:#6C4DFF; font-size:1.4rem;}
+.brand {text-align:center;} .brand .name {font-size:1.9rem; font-weight:800; letter-spacing:-.01em;}
+.brand .tag2 {font-weight:700; letter-spacing:.14em; color:#6C4DFF; font-size:.85rem; margin-top:2px;}
+.fp {width:104px; height:104px; border-radius:50%; margin:10px auto; display:flex; align-items:center; justify-content:center;
+  font-size:3rem; background: var(--card2); border:3px solid #6C4DFF; animation:pulse 2s infinite;}
+.fp.ok {border-color:#17B26A; animation:none;} .fp.off {border-color: var(--line); animation:none; opacity:.7;}
+@keyframes pulse {0% {box-shadow:0 0 0 0 #6C4DFF66;} 70% {box-shadow:0 0 0 22px #6C4DFF00;} 100% {box-shadow:0 0 0 0 #6C4DFF00;}}
+.wx {text-align:center; padding:12px 8px;} .wx .ic {font-size:2.2rem;} .wx .rg {font-weight:700;}
+.wx .pc {font-size:1.5rem; font-weight:800;}
+.sig {display:flex; gap:10px; align-items:flex-start; padding:7px 0; border-bottom:1px solid var(--line); font-size:.92rem;}
 """
 st.markdown("<style>:root{" + ";".join(f"--{k}:{v}" for k, v in P.items()) + "}" + CSS + "</style>",
             unsafe_allow_html=True)
@@ -148,7 +229,7 @@ def hint(text):
 
 
 def header(title, sub, tip=None):
-    st.markdown(f'<div class="hello" style="font-size:1.6rem">{title}</div><div class="sub">{sub}</div>',
+    st.markdown(f'<div class="hello" style="font-size:1.6rem">{t(title)}</div><div class="sub">{t(sub)}</div>',
                 unsafe_allow_html=True)
     if tip:
         hint(tip)
@@ -182,7 +263,7 @@ def kpi(title, icon, value, note, vals, color, good_when_up=True, delta=None):
                 unsafe_allow_html=True)
 
 
-PILL = {"Blocked": "high", "Needs review": "med", "Escalated": "med", "Approved": "low", "Open": "mute"}
+PILL = {"Paused": "high", "Released": "low", "Blocked": "high", "Needs review": "med", "Escalated": "med", "Approved": "low", "Open": "mute"}
 
 
 def html_table(d, cols, n=10, h=380):
@@ -208,9 +289,9 @@ TXN_COLS = [("time", "When"), ("customer", "Customer"), ("amount", "Amount"), ("
             ("risk", "Risk (0-100)"), ("reason", "Why flagged"), ("status", "Result")]
 
 
-def gauge(s, h=220):
+def gauge(s, h=220, title="Risk level (0 = safe, 100 = danger)"):
     col = GREEN if s < 50 else AMBER if s < 80 else RED
-    fig = go.Figure(go.Indicator(mode="gauge+number", value=s, title={"text": "Risk level (0 = safe, 100 = danger)"},
+    fig = go.Figure(go.Indicator(mode="gauge+number", value=s, title={"text": title},
                                  gauge={"axis": {"range": [0, 100]}, "bar": {"color": col},
                                         "steps": [{"range": [0, 50], "color": "rgba(23,178,106,.22)"},
                                                   {"range": [50, 80], "color": "rgba(245,165,36,.25)"},
@@ -313,13 +394,13 @@ def loop_html(extra=""):
 # ------------------------------------------------------------------ pages
 def page_home():
     l, r = st.columns([3, 1.3])
-    l.markdown('<div class="hello">Hello, Fraud Investigator! 👋</div>'
-               '<div class="sub">A simple view of what is happening and what needs you</div>', unsafe_allow_html=True)
+    l.markdown(f'<div class="hello">{t("Hello, Fraud Investigator! 👋")}</div>'
+               f'<div class="sub">{t("A simple view of what is happening and what needs you")}</div>', unsafe_allow_html=True)
     r.markdown(f'<div class="live"><span class="dot"></span><b>Live</b> · Updated {df.time.max():%d %b %Y, %H:%M}</div>',
                unsafe_allow_html=True)
     d24 = df[df.time > df.time.max() - pd.Timedelta("24h")]
     blk, rev = d24[d24.status == "Blocked"], d24[d24.status == "Needs review"]
-    callout(f"<b>Today at a glance:</b> in the last 24 hours FraudShield checked <b>{len(d24):,}</b> transactions. "
+    callout(f"<b>Today at a glance:</b> in the last 24 hours FraudNexa checked <b>{len(d24):,}</b> transactions. "
             f"<b>{len(blk)}</b> looked like fraud and were blocked automatically, protecting <b>${blk.amount.sum():,.0f}</b>. "
             f"<b>{len(rev)}</b> more need a person to take a look.", "warn" if len(rev) else "ok")
     with st.expander("🆕 New here? How to read this page"):
@@ -330,6 +411,24 @@ def page_home():
 - 🔴 **80 – 100 High:** blocked automatically
 
 Use the menu on the left to move between sections. Tap **Dark mode** at the bottom of the menu to change the look.""")
+
+    fa, fb = st.columns(2)
+    with fa, card("🌦️ " + t("Tomorrow's fraud weather"), "New"):
+        _ev = list(EVENTS)[0]
+        _sp = forecast(_ev)[0]
+        _r, _c = np.unravel_index(np.argmax(_sp.values), _sp.shape)
+        _ic, _lv, _ = wx_level(_sp.values.max())
+        st.markdown(f"<div style='font-size:1.05rem'>{_ic} <b>{_lv}</b> — {_sp.index[_r]} · {_sp.columns[_c]} "
+                    f"<b>+{_sp.values.max():.0f}%</b></div>", unsafe_allow_html=True)
+        st.caption(_ev)
+        st.page_link(PG["forecast"], label=t("Fraud Forecast"), icon="➡️")
+    with fb, card("📞 " + t("Scam Call Guard"), "New"):
+        _cs = coach_df()
+        _hot = _cs[(_cs.risk >= 70) & (~_cs.id.isin(ss.coach))]
+        st.markdown(f"<div style='font-size:1.05rem'>🚨 <b>{len(_hot)}</b> transfer(s) where the customer may be "
+                    f"under pressure right now</div>", unsafe_allow_html=True)
+        st.caption("Long call + big transfer + hesitation + first-time payee")
+        st.page_link(PG["coach"], label=t("Scam Call Guard"), icon="➡️")
 
     g = [x for _, x in df.set_index("time").resample("3h")][:-1]
     k = st.columns(4)
@@ -364,7 +463,7 @@ Use the menu on the left to move between sections. Tap **Dark mode** at the bott
     with d, card("🤖 Ask the AI assistant", "Beta"):
         assistant("home")
 
-    with st.expander("🔁 How FraudShield keeps learning"):
+    with st.expander("🔁 How FraudNexa keeps learning"):
         loop_html(f"<center><small>Decisions you gave this session: <b>{len(ss.decisions)}</b></small></center>")
 
 
@@ -430,7 +529,7 @@ def page_behaviour():
 
 def page_assistant():
     header("AI Assistant", "Ask questions in plain English", "Tap a suggested question or type your own.")
-    with card("🤖 FraudShield AI Assistant", "Beta"):
+    with card("🤖 FraudNexa AI Assistant", "Beta"):
         assistant("page")
 
 
@@ -527,6 +626,263 @@ def page_reports():
         html_table(df.sort_values("time", ascending=False), TXN_COLS, 100, 480)
 
 
+# ------------------------------------------------------------------ Feature 1: Fraud weather forecast
+REGIONS = ["Delhi NCR", "Mumbai", "Bengaluru", "Hyderabad", "Chennai", "Kolkata", "Pune", "Ahmedabad"]
+FTYPES = ["UPI collect scam", "Card-not-present", "Account takeover", "Fake offer links", "SIM swap", "Refund scam"]
+EVENTS = {
+    "Year-End Mega Sale (tomorrow)": ([45, 60, 25, 55, 15, 50], [1.0, 1.15, 1.1, 0.9, 0.85, 0.7, 0.8, 0.75]),
+    "Diwali": ([60, 50, 30, 70, 20, 40], [1.2, 1.1, 0.9, 0.85, 0.8, 0.9, 0.85, 1.15]),
+    "Billion Days Sale": ([30, 85, 35, 60, 20, 70], [1.0, 1.1, 1.25, 1.0, 0.95, 0.7, 1.0, 0.8]),
+    "Normal day": ([8, 10, 6, 9, 4, 7], [1.0] * 8),
+}
+ACTIONS = {
+    "UPI collect scam": "Block collect requests above $500 from unknown senders and show a warning banner in the app.",
+    "Card-not-present": "Ask for an extra OTP on card payments from new devices and lower online limits for 24 hours.",
+    "Account takeover": "Force a re-login after password resets and hold payee changes for 2 hours.",
+    "Fake offer links": "Send an SMS alert: 'We never ask for OTP or PIN. Beware of fake sale links.'",
+    "SIM swap": "Delay large transfers for 24 hours after a SIM change and call the customer to confirm.",
+    "Refund scam": "Pause refund requests that arrive during a phone call and confirm by call-back.",
+}
+
+
+@st.cache_data
+def forecast(event):
+    """SAMPLE DATA. Replace with your model: needs % rise vs a normal day for each region x fraud type."""
+    base, rw = EVENTS[event]
+    rng = np.random.default_rng(zlib.crc32(event.encode()))
+    spike = np.outer(rw, base) * rng.uniform(0.85, 1.15, (len(REGIONS), len(FTYPES)))
+    spike = pd.DataFrame(spike.round(0), index=REGIONS, columns=FTYPES)
+    normal = pd.DataFrame(np.random.default_rng(3).integers(8, 40, spike.shape), index=REGIONS, columns=FTYPES)
+    return spike, normal
+
+
+def wx_level(p):
+    return (("☀️", "Calm", "low") if p < 15 else ("⛅", "Watch", "low") if p < 40 else
+            ("🌧️", "Warning", "med") if p < 70 else ("⛈️", "Severe", "high"))
+
+
+def page_forecast():
+    header("Fraud Weather Forecast", "Which regions and fraud types may spike tomorrow",
+           "Think of it like a weather app. Pick an event, see where the storm is, and get your team ready before it arrives.")
+    ev = st.selectbox("Event to prepare for", list(EVENTS), help="Sample events. Connect your own calendar and model.")
+    spike, normal = forecast(ev)
+    extra = (normal * spike / 100).round(0)
+    r, c = np.unravel_index(np.argmax(spike.values), spike.shape)
+    ic, lv, kind = wx_level(spike.values.max())
+    callout(f"<b>{ic} {lv} fraud weather expected tomorrow.</b> Biggest spike: <b>{spike.index[r]} · {spike.columns[c]}"
+            f" (+{spike.values.max():.0f}%)</b>. About <b>{int(extra.values.sum()):,}</b> extra fraud attempts are likely "
+            f"across all regions.", "ok" if kind == "low" and lv != "Watch" else "warn" if kind != "high" else "bad")
+
+    k = st.columns(4)
+    reg_avg = spike.mean(axis=1)
+    k[0].metric("Average rise", f"+{spike.values.mean():.0f}%")
+    k[1].metric("Extra cases expected", f"{int(extra.values.sum()):,}")
+    k[2].metric("Hottest region", reg_avg.idxmax())
+    k[3].metric("Peak hours", "8 PM – 11 PM")
+
+    with card("🗺️ Region by region"):
+        cols = st.columns(4)
+        for i, rg in enumerate(REGIONS):
+            top = spike.loc[rg].idxmax()
+            ic2, lv2, kd = wx_level(spike.loc[rg].max())
+            with cols[i % 4]:
+                st.markdown(f"<div class='tile wx'><div class='ic'>{ic2}</div><div class='rg'>{rg}</div>"
+                            f"<div class='pc'>+{spike.loc[rg].max():.0f}%</div><small>{top}</small><br>"
+                            f"<span class='pill {kd}'>{lv2}</span></div>", unsafe_allow_html=True)
+        st.write("")
+
+    a, b = st.columns([1.5, 1])
+    with a, card("🔥 Which fraud type, where? (% rise vs a normal day)"):
+        fig = px.imshow(spike, aspect="auto", color_continuous_scale=[[0, GREEN], [.35, AMBER], [1, RED]])
+        fig.update_traces(texttemplate="+%{z:.0f}%")
+        fig.update_layout(coloraxis_colorbar_title="% rise")
+        st.plotly_chart(style(fig, 390), width="stretch")
+    with b, card("🕗 When will it peak?"):
+        h = np.arange(24)
+        shape = np.exp(-((h - 21) / 3) ** 2) + .5 * np.exp(-((h - 11) / 2.5) ** 2) + .3
+        norm = 40 + 25 * np.exp(-((h - 14) / 5) ** 2)
+        fc = norm * (1 + spike.values.mean() / 100 * shape / shape.max() * 1.6)
+        fig = go.Figure([go.Scatter(x=h, y=norm, name="Normal day", line=dict(color=BLUE, dash="dot")),
+                         go.Scatter(x=h, y=fc, name="Forecast", line=dict(color=RED, width=3), fill="tonexty",
+                                    fillcolor="rgba(240,72,100,.15)")])
+        fig.update_layout(xaxis_title="Hour of day", yaxis_title="Fraud attempts", legend=dict(orientation="h", y=-.25))
+        st.plotly_chart(style(fig, 390), width="stretch")
+
+    with card("✅ Get ready — suggested actions", "Auto-generated"):
+        flat = spike.stack().sort_values(ascending=False).head(4)
+        for i, ((rg, ft), v) in enumerate(flat.items()):
+            st.checkbox(f"**{rg} · {ft}** (+{v:.0f}%, ~{int(extra.loc[rg, ft])} extra cases): {ACTIONS[ft]}", key=f"prep_{ev}_{i}")
+
+
+# ------------------------------------------------------------------ Feature 2: coached scam detection
+@st.cache_data
+def coach_sessions():
+    """SAMPLE DATA. Replace with your call-centre / mobile-app signals. One row per transfer in progress."""
+    cols = ["id", "customer", "payee", "amount", "usual", "call_min", "typing", "hesitation", "first_payee", "age"]
+    rows = [
+        ("TRF-7001", "CUST-10412", "Quick Trade Services", 4800, 300, 24, .40, 42, True, 67),
+        ("TRF-7002", "CUST-10433", "Landlord (monthly)", 220, 180, 0, 1.0, 3, False, 34),
+        ("TRF-7003", "CUST-10425", "Tax Refund Dept", 2500, 400, 18, .55, 25, True, 72),
+        ("TRF-7004", "CUST-10440", "Gadget World", 1200, 900, 12, .80, 8, True, 45),
+        ("TRF-7005", "CUST-10419", "Supplier Ltd", 9000, 7500, 0, .95, 5, False, 29),
+        ("TRF-7006", "CUST-10451", "Insurance Help Desk", 3100, 500, 31, .50, 33, False, 58),
+        ("TRF-7007", "CUST-10447", "Friend (new)", 650, 600, 6, .90, 6, True, 41),
+        ("TRF-7008", "CUST-10408", "Secure Wallet Co", 7200, 1000, 15, .65, 19, True, 63),
+    ]
+    return pd.DataFrame(rows, columns=cols)
+
+
+def coach_score(amount, usual, call_min, typing, hes, first):
+    sig = [("Big transfer during a long phone call", call_min >= 10 and amount >= 1000, 30,
+            f"A {call_min:.0f}-minute call is open while sending ${amount:,.0f}"),
+           ("Slow, careful typing", typing <= .65, 20, f"Typing at {typing * 100:.0f}% of their normal speed"),
+           ("Long hesitation before confirming", hes >= 20, 20, f"{hes:.0f} seconds of pause before confirming"),
+           ("First-time payee", bool(first), 20, "This customer has never paid this person before"),
+           ("Much bigger than usual", amount >= 3 * usual, 10, f"{amount / max(usual, 1):.1f}× their usual transfer")]
+    return min(sum(w for _, on, w, _ in sig if on), 100), sig
+
+
+def coach_df():
+    d = coach_sessions().copy()
+    d["risk"] = [coach_score(r.amount, r.usual, r.call_min, r.typing, r.hesitation, r.first_payee)[0] for r in d.itertuples()]
+    return d
+
+
+def page_coach():
+    header("Coached Scam Detection", "Spot customers who are being guided by a scammer on a call",
+           "Here the customer is NOT the fraudster. They are being tricked by someone on the phone telling them what to do. "
+           "We look for the tell-tale signs and let you pause the transfer before the money leaves.")
+    d = coach_df()
+    d["decision"] = [ss.coach.get(i, "Open") for i in d.id]
+    d["call"] = [f"{m:.0f} min" if m else "No call" for m in d.call_min]
+    hot = d[(d.risk >= 70) & (d.decision == "Open")]
+    if len(hot):
+        callout(f"<b>🚨 {len(hot)} transfer(s) need action now.</b> The customer may be under pressure. "
+                "Pause the transfer and call them back on their registered number.", "bad")
+    else:
+        callout("<b>All clear.</b> No open transfers look coached right now.", "ok")
+    k = st.columns(3)
+    k[0].metric("Transfers checked", len(d))
+    k[1].metric("Possible coached scams", int((d.risk >= 70).sum()))
+    k[2].metric("Paused by you", sum(v == "Paused" for v in ss.coach.values()))
+
+    a, b = st.columns([1.1, 1.2])
+    with a, card("📞 Transfers in progress"):
+        html_table(d.sort_values("risk", ascending=False), [("customer", "Customer"), ("payee", "Paying to"),
+                   ("amount", "Amount"), ("call", "On call"), ("risk", "Pressure score"), ("decision", "Decision")], 10, 430)
+    with b, card("🕵️ Check one transfer", "Live"):
+        o = d.sort_values("risk", ascending=False).reset_index(drop=True)
+        labels = [f"{r.customer} · ${r.amount:,.0f} · score {r.risk}" for r in o.itertuples()]
+        sel = st.selectbox("Choose a transfer", labels)
+        r = o.iloc[labels.index(sel)]
+        score_, sig = coach_score(r.amount, r.usual, r.call_min, r.typing, r.hesitation, r.first_payee)
+        st.plotly_chart(gauge(score_, 190, "Pressure score (0 = calm, 100 = coached)"), width="stretch")
+        if score_ >= 70:
+            callout(f"⚠️ <b>{t('Customer may be under pressure')}.</b> Age {r.age}, paying <b>{_html.escape(r.payee)}</b>. "
+                    "A scammer may be on the line guiding them step by step.", "bad")
+        elif score_ >= 40:
+            callout("<b>Worth a quick check.</b> A few signs are present, but not enough to stop the transfer.", "warn")
+        else:
+            callout("<b>Looks like a normal transfer.</b>", "ok")
+        for name, on, w, detail in sig:
+            st.markdown(f"<div class='sig'><span>{'⚠️' if on else '✅'}</span><span><b>{name}</b>"
+                        f"{' (+' + str(w) + ')' if on else ''}<br><small>{detail if on else 'Not seen'}</small></span></div>",
+                        unsafe_allow_html=True)
+        cur = ss.coach.get(r.id)
+        if cur:
+            callout(f"Your decision is saved: <b>{cur}</b>", "ok")
+        c = st.columns(3)
+        for col, (lbl, val, kind) in zip(c, [("⏸️ " + t("Pause transfer & call back"), "Paused", "primary"),
+                                             ("✅ " + t("Release transfer"), "Released", "secondary"),
+                                             ("⬆️ " + t("Escalate"), "Escalated", "secondary")]):
+            if col.button(lbl, key=f"co_{r.id}_{val}", type=kind, width="stretch"):
+                ss.coach[r.id] = val
+                st.toast("Transfer paused. Call the customer back on their registered number." if val == "Paused"
+                         else f"{val}.", icon="📞")
+                st.rerun()
+        with st.expander("📋 What to say on the call-back"):
+            st.markdown("""
+1. *"We paused your transfer to keep you safe. Is anyone on the phone with you right now?"*
+2. *"Has anyone told you to move money, keep it secret or ignore bank warnings?"*
+3. *"Please hang up and don't share OTPs or PINs. We will never ask for them."*
+4. If yes to any: keep the transfer on hold, freeze new payees and escalate to the fraud team.""")
+
+    with st.expander("🧪 Try it yourself — see how the score reacts"):
+        x = st.columns(5)
+        amt = x[0].number_input("Amount ($)", 0, 50000, 3000, 100)
+        cm = x[1].slider("Call length (min)", 0, 60, 15)
+        ty = x[2].slider("Typing speed (% of normal)", 20, 120, 55)
+        hs = x[3].slider("Hesitation (sec)", 0, 90, 25)
+        fp_ = x[4].toggle("First-time payee", True)
+        sc, _ = coach_score(amt, 500, cm, ty / 100, hs, fp_)
+        txt, cls = band(sc)
+        st.markdown(f"Pressure score: <span class='rk {cls}'>{sc:.0f}</span> — {txt.replace('risk', 'pressure')}", unsafe_allow_html=True)
+
+
+# ------------------------------------------------------------------ Feature 3: fingerprint (biometric) sign-in
+BIO_FILE = Path(__file__).with_name(".fraudnexa_biometric.json")
+
+
+def bio_get():
+    try:
+        return json.loads(BIO_FILE.read_text())
+    except Exception:
+        return None
+
+
+def bio_set(d):
+    try:
+        BIO_FILE.write_text(json.dumps(d)) if d else BIO_FILE.unlink(missing_ok=True)
+    except Exception:
+        ss["_bio_mem"] = d
+    ss["_bio_mem"] = d
+
+
+def bio_status():
+    return bio_get() or ss.get("_bio_mem")
+
+
+def scan_animation(label="Touch the fingerprint sensor…", secs=1.4):
+    ph = st.empty()
+    ph.markdown(f"<div class='fp'>👆</div><center><small>{label}</small></center>", unsafe_allow_html=True)
+    time.sleep(secs)
+    ph.empty()
+
+
+def page_security():
+    header("My Security", "Protect your account with fingerprint sign-in",
+           "Register your fingerprint once, then sign in with a single touch instead of typing a password.")
+    bio = bio_status()
+    a, b = st.columns(2)
+    with a, card("👤 Account"):
+        st.markdown(f"**User:** {ss.user}  \n**Role:** Fraud Investigator  \n**Language:** {ss.lang}")
+        pts = 1 + (1 if bio else 0)
+        st.progress(pts / 2, text=f"Security strength: {pts} of 2 sign-in methods")
+        st.markdown(f"✅ Password set  \n{'✅' if bio else '⬜'} Fingerprint registered")
+    with b, card("👆 Fingerprint", "Enabled" if bio else "Not set up"):
+        st.markdown(f"<div class='fp {'ok' if bio else 'off'}'>{'✅' if bio else '👆'}</div>", unsafe_allow_html=True)
+        if bio:
+            st.caption(f"Registered for **{bio['user']}** on {bio['when']}. Template ID ends in …{bio['tid'][-6:]}")
+            if st.button("🗑️ Remove fingerprint", width="stretch"):
+                bio_set(None)
+                ss["_bio_mem"] = None
+                st.toast("Fingerprint removed.", icon="🗑️")
+                st.rerun()
+        else:
+            if st.button("➕ Register my fingerprint", type="primary", width="stretch"):
+                bar = st.progress(0, text="Place your finger on the sensor")
+                for i in range(1, 4):
+                    time.sleep(.7)
+                    bar.progress(i / 3, text=f"Scan {i} of 3 captured")
+                tpl = secrets.token_hex(16)
+                bio_set({"user": ss.user, "tid": hashlib.sha256((ss.user + tpl).encode()).hexdigest(),
+                         "when": f"{datetime.now():%d %b %Y, %H:%M}"})
+                st.toast("Fingerprint registered!", icon="✅")
+                st.rerun()
+    callout("ℹ️ <b>Demo mode:</b> the scan is simulated and only a hashed ID is stored. For real fingerprints on phones and "
+            "laptops, connect <b>WebAuthn / passkeys</b>. The browser then handles the sensor and your app never sees the print.", "tip")
+
+
 # ------------------------------------------------------------------ login + navigation
 def _secret(key, default):
     try:
@@ -542,27 +898,42 @@ def login_page():
     with mid:
         st.markdown("<br><br>", unsafe_allow_html=True)
         with st.container(border=True):
-            st.markdown("<div style='text-align:center'><div style='font-size:3rem'>🛡️</div>"
-                        "<div class='hello' style='font-size:1.7rem'>FraudShield AI</div>"
-                        "<div class='sub'>Detect · Understand · Prevent</div></div>", unsafe_allow_html=True)
-            with st.form("login"):
-                u = st.text_input("Username")
-                p = st.text_input("Password", type="password")
-                go_ = st.form_submit_button("Sign in", type="primary", width="stretch")
-            if go_:
-                if hmac.compare_digest(u, str(_secret("APP_USER", "admin"))) and \
-                        hmac.compare_digest(p, str(_secret("APP_PASSWORD", "admin123"))):
-                    ss.auth = True
-                    st.rerun()
-                st.error("Incorrect username or password.")
-        st.toggle("🌙 Dark mode", key="dark")
+            st.markdown(f"<div class='brand'><div style='font-size:3rem'>🛡️</div><div class='name'>FraudNexa</div>"
+                        f"<div class='tag2'>{TAGLINE.upper()}</div></div><br>", unsafe_allow_html=True)
+            tab_pw, tab_fp = st.tabs(["🔑 " + t("Password"), "👆 " + t("Fingerprint")])
+            with tab_pw:
+                with st.form("login"):
+                    u = st.text_input(t("Username"))
+                    p = st.text_input(t("Password"), type="password")
+                    go_ = st.form_submit_button(t("Sign in"), type="primary", width="stretch")
+                if go_:
+                    if hmac.compare_digest(u, str(_secret("APP_USER", "admin"))) and \
+                            hmac.compare_digest(p, str(_secret("APP_PASSWORD", "admin123"))):
+                        ss.auth, ss.user = True, u
+                        st.rerun()
+                    st.error("Incorrect username or password.")
+            with tab_fp:
+                bio = bio_status()
+                if bio:
+                    st.markdown(f"<div class='fp'>👆</div><center><small>Welcome back, <b>{bio['user']}</b></small></center>",
+                                unsafe_allow_html=True)
+                    if st.button("👆 " + t("Sign in") + " — " + t("Fingerprint"), type="primary", width="stretch"):
+                        scan_animation()
+                        ss.auth, ss.user = True, bio["user"]
+                        st.rerun()
+                else:
+                    st.markdown("<div class='fp off'>👆</div>", unsafe_allow_html=True)
+                    callout("No fingerprint registered yet. Sign in with your password, then open <b>My Security</b> to add one.", "tip")
+        c1, c2 = st.columns(2)
+        c1.toggle("🌙 " + t("Dark mode"), key="dark")
+        c2.selectbox("🌐 " + t("Language"), list(LANGS), key="lang")
 
 
 if not ss.get("auth"):
     login_page()
     st.stop()
 
-PG = {k: st.Page(fn, title=t, icon=i, url_path=k, default=(k == "home")) for k, (fn, t, i) in {
+PG = {k: st.Page(fn, title=t(ttl), icon=i, url_path=k, default=(k == "home")) for k, (fn, ttl, i) in {
     "home": (page_home, "Command Centre", "🏠"),
     "alerts": (page_alerts, "Live Alerts", "🚨"), "transactions": (page_transactions, "All Transactions", "💳"),
     "map": (page_map, "Fraud Map", "🌍"),
@@ -571,24 +942,30 @@ PG = {k: st.Page(fn, title=t, icon=i, url_path=k, default=(k == "home")) for k, 
     "graph": (page_graph, "Connections", "🕸️"), "device": (page_device, "Devices & IPs", "📱"),
     "ml": (page_ml, "Model Performance", "🧠"), "trends": (page_trends, "Risk Trends", "📊"),
     "sim": (page_simulator, "What-If Simulator", "🧪"), "reports": (page_reports, "Reports & Export", "📄"),
+    "forecast": (page_forecast, "Fraud Forecast", "🌦️"), "coach": (page_coach, "Scam Call Guard", "📞"),
+    "security": (page_security, "My Security", "👆"),
 }.items()}
 
 nav = st.navigation({
-    "Home": [PG["home"]],
-    "Monitor": [PG["alerts"], PG["transactions"], PG["map"]],
-    "Customers": [PG["ranking"], PG["behaviour"]],
-    "Investigate": [PG["assistant"], PG["cases"], PG["graph"], PG["device"]],
-    "AI & Analytics": [PG["ml"], PG["trends"], PG["sim"]],
-    "Reports": [PG["reports"]],
+    t("Home"): [PG["home"]],
+    t("Protect"): [PG["forecast"], PG["coach"]],
+    t("Monitor"): [PG["alerts"], PG["transactions"], PG["map"]],
+    t("Customers"): [PG["ranking"], PG["behaviour"]],
+    t("Investigate"): [PG["assistant"], PG["cases"], PG["graph"], PG["device"]],
+    t("AI & Analytics"): [PG["ml"], PG["trends"], PG["sim"]],
+    t("Reports"): [PG["reports"]],
+    t("Account"): [PG["security"]],
 })
 
 with st.sidebar:
     st.divider()
-    st.toggle("🌙 Dark mode", key="dark")
-    st.toggle("💡 Show help tips", key="beginner")
-    if st.button("Log out", width="stretch"):
+    st.selectbox("🌐 " + t("Language"), list(LANGS), key="lang")
+    st.toggle("🌙 " + t("Dark mode"), key="dark")
+    st.toggle("💡 " + t("Show help tips"), key="beginner")
+    if st.button(t("Log out"), width="stretch"):
         ss.auth = False
         st.rerun()
     st.caption(f"Loaded transactions: {len(df)}")
 
 nav.run()
+        
