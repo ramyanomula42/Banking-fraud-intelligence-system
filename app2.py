@@ -1,4 +1,7 @@
 import hmac
+import re
+import sqlite3
+from contextlib import closing
 import html as _html
 
 import numpy as np
@@ -6,16 +9,12 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.ensemble import IsolationForest
 
 st.set_page_config(page_title="FraudShield AI", page_icon="🛡️", layout="wide")
 ss = st.session_state
 ss.setdefault("dark", False)
 ss.setdefault("beginner", True)
-ss.setdefault("decisions", {})
-ss.setdefault("notes", {})
-ss.setdefault("thr_review", 50)
-ss.setdefault("thr_block", 80)
-ss.setdefault("focus", None)
 DARK = ss.dark
 
 PURPLE, RED, GREEN, AMBER, BLUE = "#6C4DFF", "#F04864", "#17B26A", "#F5A524", "#3B82F6"
@@ -83,99 +82,113 @@ button[kind="primary"] p, button[kind="primaryFormSubmit"] p {color:#fff !import
 .node div {width:58px; height:58px; border-radius:50%; margin:0 auto 6px; display:flex; align-items:center;
   justify-content:center; font-size:1.5rem; background: var(--card2); border:2px solid #6C4DFF;}
 .arrow {color:#6C4DFF; font-size:1.4rem;}
-.tl {border-left:3px solid var(--line); margin-left:8px;}
-.tl div {position:relative; padding:2px 0 12px 16px; font-size:.9rem;}
-.tl div::before {content:""; position:absolute; left:-8px; top:6px; width:13px; height:13px; border-radius:50%; background:var(--c,#8A90B8);}
-.tl small {color: var(--mute);}
 """
 st.markdown("<style>:root{" + ";".join(f"--{k}:{v}" for k, v in P.items()) + "}" + CSS + "</style>",
             unsafe_allow_html=True)
 
 
 # ------------------------------------------------------------------ data
-FLAGGED = {"ACC-9001", "ACC-9002"}  # beneficiary accounts tied to previously confirmed fraud
+WEIGHTS = {"amount": 25, "new_device": 20, "new_payee": 12, "intl": 15, "night": 8, "velocity": 15,
+           "linked": 25, "anomaly": 10}
+NAMES = {"amount": "Unusual amount", "new_device": "New device", "new_payee": "New beneficiary",
+         "intl": "Overseas payment", "night": "Late-night activity", "velocity": "Rapid payments",
+         "linked": "Shared with other accounts", "anomaly": "Unusual pattern (ML)"}
+FRAUD, LEGIT = "Confirmed fraud", "Legitimate"
 
 
-def score(amount, new_device, intl, night, velocity, linked=0):
-    """One risk formula shared by the data, the simulator, the explanations and the AI report."""
-    return np.clip(10 + 25 * new_device + 20 * intl + 12 * night + np.minimum(amount / 600, 25) + velocity * 3
-                   + 15 * linked, 0, 100)
+def db(sql, args=()):
+    with closing(sqlite3.connect("fraud_feedback.db")) as con, con:
+        con.execute("CREATE TABLE IF NOT EXISTS fb(txn TEXT PRIMARY KEY, decision TEXT, note TEXT, at TEXT, signals TEXT)")
+        return con.execute(sql, args).fetchall()
 
 
-def contributions(r):
-    """Risk points each signal adds. Same formula as score(), so the explanation is the real scoring logic."""
-    return {"Starting level": 10, "New device": 25 * r.new_device, "Overseas payment": 20 * r.intl,
-            "Late-night activity": 12 * r.night, "Large amount": min(r.amount / 600, 25),
-            "Payment speed": 3 * r.velocity, "Beneficiary linked to past fraud": 15 * r.linked}
+def learned_weights():
+    """Signals seen in confirmed fraud gain weight; signals seen in false alarms lose it (max ±50%)."""
+    rows = db("SELECT decision, signals FROM fb")
+    out = {}
+    for k, w in WEIGHTS.items():
+        f = sum(d == FRAUD and k in s.split(",") for d, s in rows)
+        g = sum(d == LEGIT and k in s.split(",") for d, s in rows)
+        out[k] = w * (1 + 0.5 * (f - g) / (f + g + 4))
+    return out
 
 
 @st.cache_data
 def load_transactions() -> pd.DataFrame:
-    """REPLACE with your real loader (CSV / database / model output).
-    Needed columns: time, customer, amount, country, lat, lon, device, device_id, ip, beneficiary,
-    new_device, velocity. (intl, night, linked and risk are derived below.)"""
+    """SYNTHETIC data with an injected fraud ring. Replace with your real loader."""
     rng = np.random.default_rng(7)
-    n = 300
-    places = {"India": (21, 78), "Germany": (51, 10), "USA": (38, -97), "Brazil": (-10, -52), "UK": (54, -2),
-              "Nigeria": (9, 8), "Australia": (-25, 134), "Russia": (61, 90)}
-    c = rng.choice(list(places), n, p=[.4, .1, .12, .08, .08, .08, .07, .07])
-    d = pd.DataFrame({
-        "time": pd.date_range(end="2026-12-18 21:00", periods=n, freq="7min"),
-        "customer": [f"CUST-{x}" for x in rng.integers(10400, 10460, n)],
-        "amount": np.round(rng.lognormal(6.2, 1.2, n), 2), "country": c,
-        "lat": [places[x][0] + rng.normal(0, 3) for x in c], "lon": [places[x][1] + rng.normal(0, 3) for x in c],
-        "device": rng.choice(["iPhone", "Android", "Windows PC", "Mac", "Unknown"], n),
-        "device_id": [f"DEV-{x}" for x in rng.integers(100, 400, n)],
-        "ip": [f"10.{rng.integers(0, 6)}.{rng.integers(0, 20)}.{rng.integers(1, 30)}" for _ in range(n)],
-        "beneficiary": [f"ACC-{x}" for x in rng.integers(2000, 2060, n)],
-        "new_device": rng.random(n) < .25, "velocity": rng.integers(1, 10, n)})
-    ring = rng.choice(n, 7, replace=False)  # a small fraud ring sharing one IP, one device and flagged payees
-    d.loc[ring, "ip"] = "10.9.9.9"
-    d.loc[ring, "device_id"] = "DEV-777"
-    d.loc[ring, "beneficiary"] = rng.choice(sorted(FLAGGED), 7)
-    # Demo scenario: a calm domestic customer suddenly sends overseas transfers from a new device
-    t0 = pd.Timestamp("2026-12-17 07:00")
-    calm = pd.DataFrame({"time": [t0 + pd.Timedelta(hours=i) for i in range(12)], "customer": "CUST-10999",
-                         "amount": np.round(rng.uniform(30, 140, 12), 2), "country": "India", "lat": 17.4, "lon": 78.5,
-                         "device": "iPhone", "device_id": "DEV-101", "ip": "10.1.4.7",
-                         "beneficiary": [f"ACC-{x}" for x in rng.integers(2000, 2004, 12)],
-                         "new_device": False, "velocity": rng.integers(1, 3, 12)})
-    hot = pd.DataFrame({"time": pd.to_datetime(["2026-12-18 19:40", "2026-12-18 19:52", "2026-12-18 20:05", "2026-12-18 20:18"]),
-                        "customer": "CUST-10999", "amount": [6200.0, 8900.0, 7400.0, 9800.0],
-                        "country": ["UK", "Nigeria", "UK", "Russia"], "lat": [54.0, 9.0, 54.0, 61.0],
-                        "lon": [-2.0, 8.0, -2.0, 90.0], "device": "Unknown", "device_id": "DEV-777", "ip": "10.9.9.9",
-                        "beneficiary": ["ACC-9001", "ACC-9001", "ACC-9002", "ACC-9001"], "new_device": True,
-                        "velocity": [6, 7, 8, 9]})
-    d = pd.concat([d, calm, hot]).sort_values("time").reset_index(drop=True)
+    places = {"India": (21, 78), "Germany": (51, 10), "USA": (38, -97), "UK": (54, -2), "Nigeria": (9, 8)}
+    typical = {c: rng.uniform(1500, 5000) for c in range(10400, 10440)}
+    rows = []
+
+    def add(t, c, amount, country, device, payee, ip, fraud):
+        lat, lon = places[country]
+        rows.append(dict(time=t, customer=f"CUST-{c}", amount=round(float(amount), 2), country=country,
+                         lat=lat + rng.normal(0, 3), lon=lon + rng.normal(0, 3), device_id=device,
+                         device=device.split("-")[0], beneficiary=payee, ip=ip, is_fraud=fraud))
+
+    end = pd.Timestamp("2026-12-18 21:00")
+    for i in range(1500):
+        c = int(rng.integers(10400, 10440))
+        t = end - pd.Timedelta(minutes=17 * (1500 - i))
+        t = t.replace(hour=int(rng.integers(7, 23)))
+        new = rng.random() < .03   # honest customers sometimes change phone or payee
+        add(t, c, typical[c] * rng.lognormal(0, .35), "India", f"Android-{c}{'b' if new else ''}",
+            f"ACC-{c}-{rng.integers(0, 4)}", f"10.0.{c % 100}.{rng.integers(1, 4)}", False)
+    for j, c in enumerate([10417, 10422, 10431]):   # three victims, one mule account
+        for n in range(4):
+            add(end.replace(hour=2) + pd.Timedelta(minutes=j * 25 + n * 6), c, 200000 - n * 15000,
+                "Nigeria", "Windows-X9", "MULE-01", "10.9.9.9", True)
+    d = pd.DataFrame(rows).sort_values("time").reset_index(drop=True)
+    d.insert(0, "txn", [f"TXN-{20001 + i}" for i in d.index])
+    return d
+
+
+@st.cache_data
+def features(d):
+    """Behaviour signals (0 to 1) built only from each payment's own past."""
+    d = d.copy()
+    g = d.groupby("customer")
+    d["usual"] = g.amount.transform(lambda s: s.shift().expanding().median()).fillna(d.amount)
+    prior = g.cumcount()
+    for col, flag in [("device_id", "new_device"), ("beneficiary", "new_payee")]:
+        d[flag] = (~d.duplicated(["customer", col])) & (prior >= 5)
     d["intl"] = d.country != "India"
     d["night"] = d.time.dt.hour < 5
-    d["linked"] = d.beneficiary.isin(FLAGGED)
-    d["risk"] = score(d.amount, d.new_device, d.intl, d.night, d.velocity, d.linked).round(0)
+    d["velocity"] = [((d.customer == r.customer) & (d.time <= r.time) & (d.time > r.time - pd.Timedelta("1h"))).sum()
+                     for r in d.itertuples()]
+    shared = np.zeros(len(d), bool)
+    for col in ("device_id", "beneficiary", "ip"):
+        seen = {}
+        for i, (k, c) in enumerate(zip(d[col], d.customer)):
+            seen.setdefault(k, set()).add(c)
+            shared[i] |= len(seen[k]) > 1
+    x = np.c_[np.log(d.amount / d.usual), d.velocity, d.new_device, d.new_payee, d.intl, d.night]
+    a = -IsolationForest(random_state=7, contamination="auto").fit(x).score_samples(x)
+    d["s_amount"] = ((d.amount / d.usual - 1.5) / 8).clip(0, 1)
+    d["s_velocity"] = ((d.velocity - 1) / 3).clip(0, 1)
+    d["s_linked"] = shared.astype(float)
+    d["s_anomaly"] = (a > np.quantile(a, .97)).astype(float)
+    for k in ("new_device", "new_payee", "intl", "night"):
+        d[f"s_{k}"] = d[k].astype(float)
     return d
 
 
-def prepare(d):
+def points(r, w):
+    return {NAMES[k]: round(w[k] * r[f"s_{k}"], 1) for k in WEIGHTS if r[f"s_{k}"] > 0}
+
+
+def prepare(d, w):
     d = d.copy()
-    rv, bl = ss.thr_review, ss.thr_block
-    d["txn"] = [f"TXN-{20000 + i}" for i in d.index]
-    d["status"] = np.where(d.risk >= bl, "Blocked", np.where(d.risk >= rv, "Needs review", "Approved"))
-    d["band"] = np.where(d.risk >= bl, "High Risk", np.where(d.risk >= rv, "Suspicious", "Normal"))
-    d["shared_ip"] = d.groupby("ip").customer.transform("nunique")
-    # alert priority: risk first, then money at stake, flagged payee and shared infrastructure
-    d["priority"] = np.clip(d.risk * .7 + np.minimum(d.amount / 300, 15) + 6 * d.linked
-                            + np.minimum(d.shared_ip - 1, 5) * 2, 0, 100).round(0)
-
-    def why(r):
-        w = [t for t, f in [("New device", r.new_device), ("Overseas payment", r.intl), ("Late-night activity", r.night),
-                            ("Large amount", r.amount > 3000), ("Many payments in a short time", r.velocity >= 7),
-                            ("Pays an account tied to past fraud", r.linked),
-                            ("IP shared with many customers", r.shared_ip >= 3)] if f]
-        return " + ".join(w) if w else "Normal behaviour"
-    d["reason"] = d.apply(why, axis=1)
+    d["risk"] = sum(w[k] * d[f"s_{k}"] for k in WEIGHTS).clip(0, 100).round(0)
+    d["status"] = np.where(d.risk >= 80, "Blocked", np.where(d.risk >= 50, "Needs review", "Approved"))
+    d["band"] = np.where(d.risk >= 80, "High Risk", np.where(d.risk >= 50, "Suspicious", "Normal"))
+    d["reason"] = [" + ".join(points(r, w)) or "Normal behaviour" for _, r in d.iterrows()]
     return d
 
 
-df = prepare(load_transactions())
+W = learned_weights()
+df = prepare(features(load_transactions()), W)
 
 
 # ------------------------------------------------------------------ helpers
@@ -203,8 +216,7 @@ def header(title, sub, tip=None):
 
 
 def band(s):
-    return (("High risk", "high") if s >= ss.thr_block else ("Medium risk", "med") if s >= ss.thr_review
-            else ("Low risk", "low"))
+    return ("High risk", "high") if s >= 80 else ("Medium risk", "med") if s >= 50 else ("Low risk", "low")
 
 
 def style(fig, h=300):
@@ -231,15 +243,7 @@ def kpi(title, icon, value, note, vals, color, good_when_up=True, delta=None):
                 unsafe_allow_html=True)
 
 
-PILL = {"Blocked": "high", "Needs review": "med", "Escalated": "med", "Approved": "low", "Open": "mute",
-        "Fraud confirmed": "high", "Legitimate": "low", "Needs investigation": "med"}
-ALERT_COLS = [("txn", "Txn ID"), ("customer", "Customer"), ("amount", "Amount"), ("reason", "Why flagged"),
-              ("risk", "Risk"), ("priority", "Priority"), ("status", "Result")]
-
-
-def mini(col, t, v, c):
-    col.markdown(f'<div class="kpi" style="background:linear-gradient({c}22,{c}22),var(--card)">'
-                 f'<div class="kt">{t}</div><div class="kv">{v}</div></div>', unsafe_allow_html=True)
+PILL = {"Blocked": "high", "Needs review": "med", "Escalated": "med", "Confirmed fraud": "high", "Legitimate": "low", "More info needed": "med", "Approved": "low", "Open": "mute"}
 
 
 def html_table(d, cols, n=10, h=380):
@@ -250,8 +254,8 @@ def html_table(d, cols, n=10, h=380):
         for k, _ in cols:
             v = r[k]
             if k == "time": s = f"{v:%d %b, %H:%M}"
-            elif k in ("amount", "total"): s = f"${v:,.0f}"
-            elif k in ("risk", "avg_risk", "max_risk", "priority"): s = f'<span class="rk {band(v)[1]}">{v:.0f}</span>'
+            elif k in ("amount", "total"): s = f"₹{v:,.0f}"
+            elif k in ("risk", "avg_risk", "max_risk"): s = f'<span class="rk {band(v)[1]}">{v:.0f}</span>'
             elif k in ("status", "decision"): s = f'<span class="pill {PILL.get(v, "mute")}">{v}</span>'
             elif isinstance(v, (float, np.floating)): s = f"{v:,.1f}"
             else: s = _html.escape(str(v))
@@ -261,17 +265,17 @@ def html_table(d, cols, n=10, h=380):
                 unsafe_allow_html=True)
 
 
-TXN_COLS = [("txn", "Txn ID"), ("time", "When"), ("customer", "Customer"), ("amount", "Amount"), ("country", "Country"),
+TXN_COLS = [("time", "When"), ("customer", "Customer"), ("amount", "Amount"), ("country", "Country"),
             ("risk", "Risk (0-100)"), ("reason", "Why flagged"), ("status", "Result")]
 
 
 def gauge(s, h=220):
-    col = GREEN if s < ss.thr_review else AMBER if s < ss.thr_block else RED
+    col = GREEN if s < 50 else AMBER if s < 80 else RED
     fig = go.Figure(go.Indicator(mode="gauge+number", value=s, title={"text": "Risk level (0 = safe, 100 = danger)"},
                                  gauge={"axis": {"range": [0, 100]}, "bar": {"color": col},
-                                        "steps": [{"range": [0, ss.thr_review], "color": "rgba(23,178,106,.22)"},
-                                                  {"range": [ss.thr_review, ss.thr_block], "color": "rgba(245,165,36,.25)"},
-                                                  {"range": [ss.thr_block, 100], "color": "rgba(240,72,100,.25)"}]}))
+                                        "steps": [{"range": [0, 50], "color": "rgba(23,178,106,.22)"},
+                                                  {"range": [50, 80], "color": "rgba(245,165,36,.25)"},
+                                                  {"range": [80, 100], "color": "rgba(240,72,100,.25)"}]}))
     return style(fig, h)
 
 
@@ -287,257 +291,108 @@ def world_map(d, h=340):
     return style(fig, h)
 
 
-def network(n=8, h=300):
-    ang = np.linspace(0, 2 * np.pi, n, endpoint=False)
-    x, y = np.cos(ang), np.sin(ang)
-    kinds = {"Related account": BLUE, "Shared device": PURPLE, "Same IP address": GREEN, "Suspicious entity": RED}
+def network(cust=None, h=480):
+    """Customer to device / beneficiary / IP links, taken from the transactions."""
+    cust = cust or top_customer()[0]
+    cols = {"device_id": ("Device", PURPLE), "beneficiary": ("Beneficiary", AMBER), "ip": ("IP address", GREEN)}
+    mine = df[df.customer == cust]
+    ents = [(c, v) for c in cols for v in mine.sort_values("risk", ascending=False)[c].unique()[:3]]
+    others = sorted({o for c, v in ents for o in df[df[c] == v].customer if o != cust})
+    pos = {("me", cust): (0, 0)}
+    for ring, items in [(1, ents), (2, [("o", o) for o in others])]:
+        for i, node in enumerate(items):
+            a = 2 * np.pi * i / max(len(items), 1) + ring * .3
+            pos[node] = (ring * np.cos(a), ring * np.sin(a))
+    edges = [(("me", cust), e) for e in ents]
+    edges += [((c, v), ("o", o)) for c, v in ents for o in set(df[df[c] == v].customer) - {cust}]
     fig = go.Figure()
-    for xi, yi in zip(x, y):
-        fig.add_trace(go.Scatter(x=[0, xi], y=[0, yi], mode="lines", line=dict(color="#5560B0" if DARK else "#C9CEF5", width=2),
-                                 hoverinfo="skip", showlegend=False))
-    for i, (k, c) in enumerate(kinds.items()):
-        idx = list(range(i, n, 4))
-        fig.add_trace(go.Scatter(x=x[idx], y=y[idx], mode="markers", name=k, marker=dict(size=18, color=c)))
-    fig.add_trace(go.Scatter(x=[0], y=[0], mode="markers", name="Fraud hub", marker=dict(size=38, color=RED)))
+    for p, q in edges:
+        fig.add_trace(go.Scatter(x=[pos[p][0], pos[q][0]], y=[pos[p][1], pos[q][1]], mode="lines",
+                                 line=dict(color="#8A90B8", width=1.5), showlegend=False, hoverinfo="skip"))
+    for kind, (name, col) in {"me": ("Selected customer", RED), "o": ("Linked customer", BLUE), **cols}.items():
+        ns = [n for n in pos if n[0] == kind]
+        if ns:
+            fig.add_trace(go.Scatter(x=[pos[n][0] for n in ns], y=[pos[n][1] for n in ns], name=name,
+                                     mode="markers+text", text=[n[1] for n in ns], textposition="top center",
+                                     marker=dict(size=22, color=col)))
     fig.update_xaxes(visible=False)
     fig.update_yaxes(visible=False)
     return style(fig, h)
 
 
 def top_customer():
-    cid = df.groupby("customer").risk.mean().idxmax()
-    d = df[df.customer == cid].sort_values("time")
-    return cid, d.sort_values("risk", ascending=False).iloc[0], d
+    r = df.sort_values(["risk", "time"], ascending=False).iloc[0]
+    return r.customer, r, df[df.customer == r.customer].sort_values("time")
 
 
-def related(r):
-    o = df[df.customer != r.customer]
-    return dict(ip=sorted(o[o.ip == r.ip].customer.unique()), dev=sorted(o[o.device_id == r.device_id].customer.unique()),
-                ben=sorted(o[o.beneficiary == r.beneficiary].customer.unique()))
+def answer(q):
+    """Evidence-based answers read from the data (rule-based, not an LLM)."""
+    low = q.lower()
+    m = re.search(r"cust-\d+", low)
+    cid = m.group().upper() if m else ss.get("focus") or top_customer()[0]
+    d = df[df.customer == cid]
+    if d.empty:
+        return f"I found no payments for {cid}."
+    r = d.sort_values(["risk", "time"], ascending=False).iloc[0]
+    links = sorted(set(df[df.beneficiary.eq(r.beneficiary) | df.device_id.eq(r.device_id)].customer) - {cid})
+    if "last" in low:
+        return "\n".join(f"- {x.txn}: ₹{x.amount:,.0f}, {x.country}, risk {x.risk:.0f}"
+                         for x in d.sort_values("time").tail(10).itertuples())
+    if "connect" in low or "related" in low:
+        return f"Accounts sharing {r.beneficiary} or {r.device_id} with {cid}: {', '.join(links) or 'none found'}."
+    if "compare" in low:
+        return f"Usual payment about ₹{r.usual:,.0f}; {r.txn} is ₹{r.amount:,.0f} ({r.amount / r.usual:.1f}x)."
+    if "next" in low or "action" in low:
+        return ("Next: 1) hold the payment, 2) confirm with the customer on a known number, "
+                f"3) review {len(links)} linked account(s), 4) record your decision in Case Management.")
+    why = ", ".join(f"{k} (+{v:.0f})" for k, v in points(r, W).items()) or "no risk signals"
+    return (f"{r.txn} for {cid}: ₹{r.amount:,.0f}, risk {r.risk:.0f}/100. Evidence: {why}. "
+            f"Linked accounts: {', '.join(links) or 'none'}.")
 
 
-def twin(r):
-    """Behavioural digital twin: compare one payment with the customer's own earlier behaviour."""
-    h = df[(df.customer == r.customer) & (df.time < r.time)]
-    if len(h) < 3:
-        h = df[(df.customer == r.customer) & (df.index != r.name)]
-    if h.empty:
-        h = df
-    med, home, dev = h.amount.median(), h.country.mode()[0], h.device.mode()[0]
-    known = set(h.beneficiary)
-    rows = [("Payment amount", f"about ${med:,.0f}", f"${r.amount:,.0f}", min(30, 10 * np.log2(max(r.amount / max(med, 1), 1)))),
-            ("Location", home, r.country, 20 * (r.country != home)),
-            ("Device", f"{dev} (known)", r.device + (" (new)" if r.new_device else ""), 20 * bool(r.new_device or r.device != dev)),
-            ("Payment speed", f"{h.velocity.median():.0f} per hour", f"{r.velocity} per hour",
-             min(15, max(0, r.velocity - h.velocity.median()) * 3)),
-            ("Beneficiary", "known payees", "known payee" if r.beneficiary in known else "new payee",
-             15 * (r.beneficiary not in known))]
-    t = pd.DataFrame(rows, columns=["Behaviour", "Normal pattern", "This payment", "Deviation"]).round(0)
-    return t, float(t.Deviation.sum()), len(h)
-
-
-def twin_view(r):
-    tw, dev, n = twin(r)
-    c = st.columns([1, 2.4])
-    mini(c[0], "Behaviour deviation", f"{dev:.0f} / 100", RED if dev >= 50 else AMBER if dev >= 25 else GREEN)
-    c[0].caption(f"Compared with {n} earlier payments by {r.customer}.")
-    with c[1]:
-        html_table(tw, [(k, k) for k in tw.columns], 6, 260)
-    st.plotly_chart(style(px.bar(tw, x="Deviation", y="Behaviour", orientation="h", color_discrete_sequence=[RED],
-                                 labels={"Deviation": "Deviation points", "Behaviour": ""}), 220), width="stretch")
-
-
-def timeline_html(r):
-    out = ""
-    for _, x in df[(df.customer == r.customer) & (df.time <= r.time)].tail(7).iterrows():
-        evs = []
-        if x.new_device:
-            evs.append((f"Signed in from a new device ({x.device})", RED))
-        if x.linked:
-            evs.append((f"Payee {x.beneficiary} is tied to past fraud", RED))
-        evs.append((f"Paid ${x.amount:,.0f} to {x.beneficiary} from {x.country}",
-                    RED if x.risk >= ss.thr_block else AMBER if x.risk >= ss.thr_review else GREEN))
-        for t, c in evs:
-            out += f'<div style="--c:{c}"><b>{x.time:%d %b %H:%M}</b> · {_html.escape(t)} <small>(risk {x.risk:.0f})</small></div>'
-    if r.risk >= ss.thr_review:
-        out += f'<div style="--c:{PURPLE}"><b>AI</b> · Case {r.txn} opened for investigation</div>'
-    return f'<div class="tl">{out}</div>'
-
-
-def report(r):
-    c = {k: v for k, v in contributions(r).items() if v > 0 and k != "Starting level"}
-    rel, (_, dev, n) = related(r), twin(r)
-    ind = [f"- {k} (+{v:.0f} risk points)" for k, v in sorted(c.items(), key=lambda kv: -kv[1])]
-    if rel["ip"]:
-        ind.append(f"- IP address {r.ip} is also used by {len(rel['ip'])} other customers")
-    if rel["dev"]:
-        ind.append(f"- Device {r.device_id} is shared with {len(rel['dev'])} other customers")
-    act = "Hold the payment and call the customer to confirm." if r.risk >= ss.thr_review else "No action needed."
-    return (f"**AI investigation report · {r.txn} · {band(r.risk)[0]} ({r.risk:.0f}/100)**\n\n**Suspicious indicators**\n"
-            + ("\n".join(ind) or "- None found") + f"\n\n**Behaviour:** this payment deviates {dev:.0f}/100 from the "
-            f"customer's own history ({n} earlier payments compared).\n\n**Recommended next action:** {act}")
-
-
-def next_steps(r):
-    rel, s = related(r), []
-    if r.new_device:
-        s.append("Confirm the new device with the customer on their registered phone number.")
-    if r.linked:
-        s.append(f"Review every payment to {r.beneficiary}, which is tied to past fraud.")
-    if rel["ip"] or rel["dev"]:
-        s.append("Open Connections and review the accounts sharing this IP address or device.")
-    s.append("Record your decision so the Learning Engine can improve detection.")
-    return s
-
-
-GCOL = {"IP": "ip", "Device": "device_id", "Beneficiary": "beneficiary"}
-
-
-def build_graph(cust, kinds, h=440):
-    """Interactive network: the customer, the IPs / devices / payees they use, and other customers sharing them."""
-    d = df[df.customer == cust]
-    ents = [(k, v) for k in kinds for v in sorted(d[GCOL[k]].unique())]
-    risk = df.groupby("customer").risk.mean()
-    others = {}
-    for k, v in ents:
-        for c in df[df[GCOL[k]] == v].customer.unique():
-            if c != cust:
-                others.setdefault(c, []).append((k, v))
-    others = dict(sorted(others.items(), key=lambda kv: -risk[kv[0]])[:14])
-    ang = {e: 2 * np.pi * i / max(len(ents), 1) for i, e in enumerate(ents)}
-    pos = {("Customer", cust): (0.0, 0.0)}
-    pos.update({e: (np.cos(a), np.sin(a)) for e, a in ang.items()})
-    for j, (c, es) in enumerate(others.items()):
-        a, rr = np.mean([ang[e] for e in es]) + (j % 3 - 1) * .13, 1.9 + .3 * (j % 3)
-        pos[("Customer", c)] = (rr * np.cos(a), rr * np.sin(a))
-    ex, ey = [], []
-    for e in ents:
-        for c in [cust] + [c for c, es in others.items() if e in es]:
-            (x0, y0), (x1, y1) = pos[("Customer", c)], pos[e]
-            ex += [x0, x1, None]
-            ey += [y0, y1, None]
-    fig = go.Figure(go.Scatter(x=ex, y=ey, mode="lines", hoverinfo="skip", showlegend=False,
-                               line=dict(color="#5560B0" if DARK else "#C9CEF5", width=1.5)))
-    bc = lambda v: RED if v >= ss.thr_block else AMBER if v >= ss.thr_review else GREEN
-    nodes = []
-    for c in [cust] + list(others):
-        n = int((df.customer == c).sum())
-        nodes.append(("This customer" if c == cust else "Other customers", c, c, bc(risk[c]), 28 if c == cust else 15,
-                      "circle", f"{c}<br>Average risk {risk[c]:.0f}<br>{n} payments"))
-    for k, v in ents:
-        s, fl = df[df[GCOL[k]] == v], k == "Beneficiary" and v in FLAGGED
-        g = "Flagged account" if fl else k
-        nodes.append((g, f"{k} {v}", f"{k} {v}", {"IP": PURPLE, "Device": BLUE, "Beneficiary": GREEN, "Flagged account": RED}[g],
-                      18, "diamond" if fl else "square", f"{k} {v}<br>{s.customer.nunique()} customers · average risk "
-                      f"{s.risk.mean():.0f}" + ("<br>Tied to previously confirmed fraud" if fl else "")))
-    info = {}
-    for g in dict.fromkeys(x[0] for x in nodes):
-        G = [x for x in nodes if x[0] == g]
-        fig.add_trace(go.Scatter(x=[pos[("Customer", x[1])][0] if "Customer" in g or g == "This customer" else
-                                    pos[tuple(x[1].split(" ", 1))][0] for x in G],
-                                 y=[pos[("Customer", x[1])][1] if "Customer" in g or g == "This customer" else
-                                    pos[tuple(x[1].split(" ", 1))][1] for x in G],
-                                 mode="markers+text", name=g, hovertext=[x[6] for x in G], hoverinfo="text",
-                                 text=[x[2] if g != "Other customers" else "" for x in G], textposition="top center",
-                                 marker=dict(size=[x[4] for x in G], color=[x[3] for x in G], symbol=G[0][5])))
-        info.update({x[2]: x[6].replace("<br>", " · ") for x in G})
-    fig.update_xaxes(visible=False)
-    fig.update_yaxes(visible=False)
-    fig.update_layout(legend=dict(orientation="h", y=-0.05, title=""))
-    return style(fig, h), info
-
-
-def answer(q, r):
-    q = q.lower()
-    rel = related(r)
-    if "last 10" in q or "history" in q:
-        d = df[df.customer == r.customer].sort_values("time", ascending=False).head(10)
-        return f"Last {len(d)} payments by {r.customer}:\n\n" + "\n".join(
-            f"- {x.time:%d %b %H:%M} · ${x.amount:,.0f} · {x.country} · risk {x.risk:.0f}" for x in d.itertuples())
-    if any(w in q for w in ("connected", "related", "linked")):
-        names = sorted(set(rel["ben"]) | set(rel["ip"]) | set(rel["dev"]))[:8]
-        lines = [f"- {len(rel['ben'])} other customers also paid {r.beneficiary}",
-                 f"- {len(rel['ip'])} other customers use IP {r.ip}", f"- {len(rel['dev'])} share device {r.device_id}"]
-        if r.linked:
-            lines.append(f"- ⚠️ {r.beneficiary} is tied to previously confirmed fraud")
-        return "\n".join(lines) + (f"\n\nExamples: {', '.join(names)}. See Connections for the map." if names else "")
-    if "compare" in q or "behaviour" in q:
-        t, dev, n = twin(r)
-        return f"Deviation from normal: {dev:.0f}/100 ({n} earlier payments).\n\n" + "\n".join(
-            f"- {x.Behaviour}: normally {x._2}, now {x._3}" for x in t[t.Deviation > 0].itertuples()) \
-            if (t.Deviation > 0).any() else "This payment matches the customer's usual behaviour."
-    if "summar" in q or "evidence" in q:
-        return report(r)
-    if any(w in q for w in ("next", "what should", "what actions", "what can i do")):
-        return "Suggested next steps:\n\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(next_steps(r), 1))
-    c = {k: v for k, v in contributions(r).items() if v > 0 and k != "Starting level"}
-    top = ", ".join(f"{k} (+{v:.0f})" for k, v in sorted(c.items(), key=lambda kv: -kv[1])[:3])
-    return (f"{r.txn} for {r.customer} scored {r.risk:.0f}/100. Biggest reasons: {top or 'none'}. "
-            f"The payment was ${r.amount:,.0f} to {r.beneficiary} from {r.country}.")
-
-
-CHIPS = ["Why is this transaction suspicious?", "Show the customer's last 10 transactions",
-         "Find accounts connected to this beneficiary", "Compare current and historical behaviour",
-         "Summarize all evidence", "What should I investigate next?"]
-
-
-def assistant(key, r):
+def assistant(key):
     k = f"chat_{key}"
-    ss.setdefault(k, [("assistant", f"Hi! 👋 I'm looking at {r.txn} ({r.customer}). Tap a question or type your own.")])
-    cols = st.columns(2)
-    for i, ch in enumerate(CHIPS):
-        if cols[i % 2].button(ch, key=f"{key}c{i}", width="stretch"):
-            ss[k] += [("user", ch), ("assistant", answer(ch, r))]
+    ss.setdefault(k, [("assistant", "Ask about a customer, for example CUST-10417.")])
+    for i, ch in enumerate(["Why is this transaction suspicious?", "Show the last 10 transactions",
+                            "Find connected accounts", "Compare current and usual behaviour",
+                            "What should I investigate next?"]):
+        if st.button(ch, key=f"{key}c{i}", width="stretch"):
+            ss[k] += [("user", ch), ("assistant", answer(ch))]
     with st.container(height=260, border=False):
         for role, msg in ss[k][-6:]:
-            st.chat_message(role).write(msg)
+            st.chat_message(role).markdown(msg)
     q = st.chat_input("Type your question...", key=f"{key}_in")
     if q:
-        ss[k] += [("user", q), ("assistant", answer(q, r))]
+        ss[k] += [("user", q), ("assistant", answer(q))]
         st.rerun()
 
 
-DECISIONS = [("🚨 Confirm fraud", "Fraud confirmed"), ("✅ Mark legitimate", "Legitimate"),
-             ("⬆️ Escalate", "Escalated"), ("🔍 Need more info", "Needs investigation")]
-
-
-def decide(r, key):
-    i = int(r.name)
-    ss.notes[i] = st.text_area("Evidence notes (kept in the evidence vault)", ss.notes.get(i, f"{r.reason}. Verify with customer."),
-                               key=f"{key}_n{i}", height=90)
-    if ss.decisions.get(i):
-        callout(f"Your decision is saved: <b>{ss.decisions[i]}</b>. The Learning Engine uses it.", "ok")
-    cols = st.columns(2)
-    for j, (lbl, val) in enumerate(DECISIONS):
-        if cols[j % 2].button(lbl, key=f"{key}_{val}_{i}", width="stretch"):
-            ss.decisions[i] = val
-            st.toast(f"{val}. The system will learn from this.", icon="✅")
-            st.rerun()
-
-
-def pick_case(key, n=10, default=None):
-    ids = list(df[df.risk >= ss.thr_review].sort_values("priority", ascending=False).head(n).index)
-    if default is not None and default not in ids:
-        ids = [default] + ids
-    if not ids:
-        st.info("No suspicious payments right now.")
-        st.stop()
-    labels = [f"{df.txn[i]} · {df.customer[i]} · ${df.amount[i]:,.0f} · risk {df.risk[i]:.0f}" for i in ids]
-    ix = ids.index(default) if default in ids else 0
-    ss.focus = None
-    return df.loc[ids[labels.index(st.selectbox("Choose a case", labels, index=ix, key=f"{key}_sel"))]]
-
-
 def studio(key):
-    r = pick_case(key)
-    txt, cls = band(r.risk)
-    st.markdown(f'**{r.txn}** · ${r.amount:,.0f} to {r.beneficiary} ({r.country}) &nbsp;<span class="pill {cls}">{txt}</span>',
-                unsafe_allow_html=True)
-    st.caption(f"Why it was flagged: {r.reason}")
-    if st.button("🔎 Open full investigation", key=f"{key}_open"):
-        ss.focus = int(r.name)
-        st.switch_page(PG["investigate"])
-    decide(r, key)
+    a = df[df.risk >= 50].sort_values(["risk", "time"], ascending=False).head(20)
+    if a.empty:
+        return callout("No payments need review.", "ok")
+    sel = st.selectbox("Choose a case to review", a.txn.tolist(), key=f"{key}_sel",
+                       format_func=lambda t: f"{t}, {a.set_index('txn').customer[t]}")
+    r = a[a.txn == sel].iloc[0]
+    ss.focus = r.customer
+    pts = points(r, W)
+    st.markdown(f"**₹{r.amount:,.0f}** to {r.beneficiary} from {r.country}, risk **{r.risk:.0f}/100**")
+    st.dataframe(pd.DataFrame(pts.items(), columns=["Signal", "Points"]), hide_index=True, width="stretch")
+    note = st.text_area("Your notes", key=f"{key}_n_{sel}", height=80)
+    cur = db("SELECT decision FROM fb WHERE txn=?", (sel,))
+    if cur:
+        callout(f"Saved decision: <b>{cur[0][0]}</b>", "ok")
+    cols = st.columns(2)
+    for i, val in enumerate([FRAUD, LEGIT, "Escalated", "More info needed"]):
+        if cols[i % 2].button(val, key=f"{key}_{val}", width="stretch"):
+            sig = ",".join(k for k in WEIGHTS if r[f"s_{k}"] > 0)
+            db("INSERT OR REPLACE INTO fb VALUES(?,?,?,datetime('now'),?)", (sel, val, note, sig))
+            st.rerun()
+    report = (f"INVESTIGATION REPORT (synthetic data)\n{sel} | {r.customer} | {r.time}\n\n"
+              f"Amount: ₹{r.amount:,.0f} (usual ₹{r.usual:,.0f})\nRisk: {r.risk:.0f}/100\n"
+              + "".join(f"- {k}: +{v}\n" for k, v in pts.items())
+              + f"Decision: {cur[0][0] if cur else 'Open'}\nNotes: {note}\n")
+    st.download_button("Download report", report, f"{sel}.txt", key=f"{key}_dl")
 
 
 def loop_html(extra=""):
@@ -558,55 +413,32 @@ def page_home():
     d24 = df[df.time > df.time.max() - pd.Timedelta("24h")]
     blk, rev = d24[d24.status == "Blocked"], d24[d24.status == "Needs review"]
     callout(f"<b>Today at a glance:</b> in the last 24 hours FraudShield checked <b>{len(d24):,}</b> transactions. "
-            f"<b>{len(blk)}</b> looked like fraud and were blocked automatically, protecting <b>${blk.amount.sum():,.0f}</b>. "
+            f"<b>{len(blk)}</b> looked like fraud and were blocked automatically, protecting <b>₹{blk.amount.sum():,.0f}</b>. "
             f"<b>{len(rev)}</b> more need a person to take a look.", "warn" if len(rev) else "ok")
     with st.expander("🆕 New here? How to read this page"):
-        st.markdown(f"""
+        st.markdown("""
 **Risk level** is a number from 0 (safe) to 100 (very likely fraud).
-- 🟢 **0 – {ss.thr_review - 1} Low:** approved automatically
-- 🟠 **{ss.thr_review} – {ss.thr_block - 1} Medium:** a person should review it
-- 🔴 **{ss.thr_block} – 100 High:** blocked automatically
+- 🟢 **0 – 49 Low:** approved automatically
+- 🟠 **50 – 79 Medium:** a person should review it
+- 🔴 **80 – 100 High:** blocked automatically
 
 Use the menu on the left to move between sections. Tap **Dark mode** at the bottom of the menu to change the look.""")
 
     g = [x for _, x in df.set_index("time").resample("3h")][:-1]
     k = st.columns(4)
     with k[0]: kpi("Transactions checked", "💳", f"{len(df):,}", "all payments reviewed", [len(x) for x in g], BLUE)
-    with k[1]: kpi("Suspicious alerts", "⚠️", f"{(df.risk >= ss.thr_review).sum():,}", "need attention or were blocked",
-                   [(x.risk >= ss.thr_review).sum() for x in g], RED, good_when_up=False)
-    with k[2]: kpi("Money protected", "🛡️", f"${df[df.status == 'Blocked'].amount.sum():,.0f}", "stopped before it left",
-                   [x[x.risk >= ss.thr_block].amount.sum() for x in g], GREEN)
-    with k[3]: kpi("Detection accuracy", "🎯", "97.8%", "how often the system is right",
-                   [96.9, 97.2, 97.1, 97.5, 97.4, 97.8, 97.8, 97.9], PURPLE, delta=0.4)
+    with k[1]: kpi("Suspicious alerts", "⚠️", f"{(df.risk >= 50).sum():,}", "need attention or were blocked",
+                   [(x.risk >= 50).sum() for x in g], RED, good_when_up=False)
+    with k[2]: kpi("Money protected", "🛡️", f"₹{df[df.status == 'Blocked'].amount.sum():,.0f}", "stopped before it left",
+                   [x[x.risk >= 80].amount.sum() for x in g], GREEN)
+    with k[3]: st.metric("Decisions recorded", db("SELECT COUNT(*) FROM fb")[0][0])
 
-    k2 = st.columns(3)
-    sus = df[df.risk >= ss.thr_review]
-    mini(k2[0], "👥 Accounts under investigation", sus.customer.nunique(), PURPLE)
-    mini(k2[1], "💰 Potential fraud amount", f"${sus.amount.sum():,.0f}", RED)
-    mini(k2[2], "🚩 Payments to flagged accounts", int(df.linked.sum()), AMBER)
-    hi = df[df.risk >= ss.thr_block]
-    ov, ipn, lk = hi[hi.intl], df.groupby("ip").customer.nunique(), df[df.linked]
-    ipn = ipn[ipn >= 3]
-    x, y = st.columns([1.5, 1])
-    with x, card("🎯 What needs attention now?", "AI priority"):
-        for icon, title, text, idx in [
-                ("🌍", "Unusual overseas transfers", f"{len(ov)} high-risk overseas payments worth ${ov.amount.sum():,.0f}. "
-                 "Each differs from that customer's own history.", ov.priority.idxmax() if len(ov) else None),
-                ("🕸️", "Shared devices and IPs", f"{len(ipn)} IP addresses are used by 3 or more customers, a typical fraud-ring signal.",
-                 df[df.ip.isin(ipn.index)].priority.idxmax() if len(ipn) else None),
-                ("🚩", "Payments to flagged accounts", f"{len(lk)} payments (${lk.amount.sum():,.0f}) went to accounts tied to past fraud.",
-                 lk.priority.idxmax() if len(lk) else None)]:
-            c1, c2 = st.columns([4, 1.3])
-            c1.markdown(f"**{icon} {title}**  \n{text}")
-            if idx is not None and c2.button("Investigate", key=f"att_{title}", width="stretch"):
-                ss.focus = int(idx)
-                st.switch_page(PG["investigate"])
-        if st.button("▶ Open the demo scenario (CUST-10999)", key="demo_open", type="primary"):
-            ss.focus = int(df[df.customer == "CUST-10999"].priority.idxmax())
-            st.switch_page(PG["investigate"])
-    with y, card("📡 Live activity"):
-        html_table(df.sort_values("time", ascending=False),
-                   [("time", "When"), ("txn", "Txn"), ("amount", "Amount"), ("risk", "Risk")], 6, 300)
+    with card("What needs attention now?"):
+        hot = df[df.risk >= 80]
+        st.markdown(f"- **{hot.customer.nunique()} customers** have critical payments totalling **₹{hot.amount.sum():,.0f}**")
+        shared = df.groupby("beneficiary").customer.nunique()
+        for acc, n in shared[shared > 1].items():
+            st.markdown(f"- Beneficiary **{acc}** receives money from **{n} customers**")
 
     a, b = st.columns([1.3, 1.2])
     with a, card("🌍 Where is risky activity happening?", "Live"):
@@ -626,20 +458,20 @@ Use the menu on the left to move between sections. Tap **Dark mode** at the bott
         for lab, on, ok in [("Used a new device", r0.new_device, "Used a known device"),
                             ("Paid from overseas", r0.intl, "Paid from home country"),
                             ("Active at an unusual hour", r0.night, "Active at normal hours"),
-                            ("Made many payments quickly", r0.velocity >= 7, "Normal payment pace")]:
+                            ("Made many payments quickly", r0.velocity >= 3, "Normal payment pace")]:
             st.markdown(f"{'⚠️' if on else '✅'} {lab if on else ok}")
     with d, card("🤖 Ask the AI assistant", "Beta"):
-        assistant("home", top_customer()[1])
+        assistant("home")
 
     with st.expander("🔁 How FraudShield keeps learning"):
-        loop_html(f"<center><small>Decisions you gave this session: <b>{len(ss.decisions)}</b></small></center>")
+        loop_html(f"<center><small>Decisions you gave this session: <b>{db("SELECT COUNT(*) FROM fb")[0][0]}</b></small></center>")
 
 
 def page_alerts():
     header("Live Alerts", "Payments that need attention right now", "Move the slider to see only the riskiest payments.")
     thr = st.slider("Show payments with a risk level of at least", 0, 100, 70)
     with card("Alerts"):
-        html_table(df[df.risk >= thr].sort_values("priority", ascending=False), ALERT_COLS, 30, 520)
+        html_table(df[df.risk >= thr].sort_values("risk", ascending=False), TXN_COLS, 30, 520)
 
 
 def page_transactions():
@@ -647,13 +479,13 @@ def page_transactions():
     c = st.columns(3)
     cs = c[0].multiselect("Country", sorted(df.country.unique()))
     stt = c[1].multiselect("Result", ["Approved", "Needs review", "Blocked"])
-    amt = c[2].slider("Minimum amount ($)", 0, int(df.amount.max()), 0)
+    amt = c[2].slider("Minimum amount (₹)", 0, int(df.amount.max()), 0)
     d = df[df.amount >= amt]
     d = d[d.country.isin(cs)] if cs else d
     d = d[d.status.isin(stt)] if stt else d
     with card(f"{len(d)} payments match"):
         st.plotly_chart(style(px.histogram(d, x="amount", nbins=40, color_discrete_sequence=[PURPLE],
-                                           labels={"amount": "Payment amount ($)"})), width="stretch")
+                                           labels={"amount": "Payment amount (₹)"})), width="stretch")
         html_table(d.sort_values("time", ascending=False), TXN_COLS, 25, 420)
 
 
@@ -677,30 +509,33 @@ def page_ranking():
 
 
 def page_behaviour():
-    header("Customer Behaviour", "Is this customer acting like they normally do?",
-           "We compare recent activity with the customer's usual pattern.")
-    cust = st.selectbox("Choose a customer", sorted(df.customer.unique()))
+    header("Customer Behaviour", "Normal pattern compared with the latest risky activity")
+    ids = sorted(df.customer.unique())
+    cust = st.selectbox("Choose a customer", ids, index=ids.index(ss.get("focus") or top_customer()[0]))
+    ss.focus = cust
     d = df[df.customer == cust].sort_values("time")
-    txt, cls = band(d.risk.mean())
-    callout(f"<b>{cust}</b> made <b>{len(d)}</b> payments with an average risk of <b>{d.risk.mean():.0f}</b> ({txt}).",
-            "bad" if cls == "high" else "warn" if cls == "med" else "ok")
-    with card("🧬 Behavioural digital twin", "Normal vs this payment"):
-        twin_view(df.loc[d.risk.idxmax()])
-    a, b = st.columns(2)
-    with a, card("Risk over time"):
-        st.plotly_chart(style(px.area(d, x="time", y="risk", color_discrete_sequence=[RED],
-                                      labels={"time": "", "risk": "Risk level"})), width="stretch")
-    with b, card("Spending over time"):
-        st.plotly_chart(style(px.bar(d, x="time", y="amount", color_discrete_sequence=[PURPLE],
-                                     labels={"time": "", "amount": "Amount ($)"})), width="stretch")
-    with card("Recent payments"):
-        html_table(d.sort_values("time", ascending=False), TXN_COLS, 10)
+    r = d.sort_values(["risk", "time"], ascending=False).iloc[0]
+    past = d[d.time < r.time]
+    past = past if len(past) else d
+    with card("Behavioural digital twin"):
+        st.table(pd.DataFrame({
+            "Behaviour": ["Amount", "Location", "Device", "Beneficiary", "Payments in 1 hour"],
+            "Normal": [f"₹{past.amount.quantile(.1):,.0f} to ₹{past.amount.quantile(.9):,.0f}", past.country.mode()[0],
+                       past.device_id.mode()[0], f"{past.beneficiary.nunique()} seen before", f"{past.velocity.median():.0f}"],
+            "Current": [f"₹{r.amount:,.0f}", r.country, r.device_id, r.beneficiary, str(r.velocity)],
+        }).set_index("Behaviour"))
+    with card("Amount over time"):
+        st.plotly_chart(style(px.scatter(d, x="time", y="amount", color="risk", log_y=True,
+                                         color_continuous_scale=[GREEN, AMBER, RED], range_color=[0, 100])), width="stretch")
+    with card("Investigation timeline (24 hours up to the riskiest payment)"):
+        for x in d[(d.time <= r.time) & (d.time > r.time - pd.Timedelta("24h"))].tail(8).itertuples():
+            st.markdown(f"**{x.time:%d %b %H:%M}** {x.txn}: ₹{x.amount:,.0f} to {x.beneficiary}. {x.reason}")
 
 
 def page_assistant():
     header("AI Assistant", "Ask questions in plain English", "Tap a suggested question or type your own.")
     with card("🤖 FraudShield AI Assistant", "Beta"):
-        assistant("page", top_customer()[1])
+        assistant("page")
 
 
 def page_cases():
@@ -710,31 +545,20 @@ def page_cases():
     with a, card("🕵️ Review a case", "In progress"):
         studio("cases")
     with b, card("📋 All open cases"):
-        c = df[df.risk >= 75].sort_values("risk", ascending=False).head(15).copy()
-        c["decision"] = [ss.decisions.get(i, "Open") for i in c.index]
-        html_table(c, [("txn", "Txn ID"), ("customer", "Customer"), ("amount", "Amount"), ("reason", "Why flagged"), ("risk", "Risk"),
+        c = df[df.risk >= 50].sort_values("risk", ascending=False).head(15).copy()
+        saved = dict(db("SELECT txn, decision FROM fb"))
+        c["decision"] = [saved.get(t, "Open") for t in c.txn]
+        html_table(c, [("customer", "Customer"), ("amount", "Amount"), ("reason", "Why flagged"), ("risk", "Risk"),
                        ("decision", "Decision")], 15, 520)
 
 
 def page_graph():
-    header("Connections", "See which accounts, devices, IPs and payees are linked",
-           "Pick a customer. The map shows what they share with other customers. Red diamonds are payees tied to past fraud.")
-    top = list(df.groupby("customer").risk.mean().sort_values(ascending=False).index[:30])
-    c = st.columns([1.2, 1.6])
-    cust = c[0].selectbox("Start from customer", top)
-    kinds = c[1].multiselect("Show", list(GCOL), default=list(GCOL))
-    fig, info = build_graph(cust, kinds or list(GCOL), 520)
+    header("Connections", "See which accounts, devices, IPs and beneficiaries are linked")
+    ids = sorted(df.customer.unique())
+    cust = st.selectbox("Centre on customer", ids, index=ids.index(ss.get("focus") or top_customer()[0]))
+    ss.focus = cust
     with card("Fraud network"):
-        st.plotly_chart(fig, width="stretch")
-        sel = st.selectbox("Node details", list(info))
-        st.write(info[sel])
-    rings = pd.concat([df.groupby(k).agg(customers=("customer", "nunique"), payments=("risk", "size"), avg_risk=("risk", "mean"))
-                       .reset_index().rename(columns={k: "entity"}).assign(kind=lab)
-                       for k, lab in [("ip", "IP address"), ("device_id", "Device")]])
-    with card("Suspected fraud rings", "3+ customers on one IP or device"):
-        html_table(rings[rings.customers >= 3].sort_values("avg_risk", ascending=False),
-                   [("kind", "Type"), ("entity", "Entity"), ("customers", "Customers"), ("payments", "Payments"),
-                    ("avg_risk", "Average risk")], 8, 260)
+        st.plotly_chart(network(cust, 560), width="stretch")
 
 
 def page_device():
@@ -752,24 +576,19 @@ def page_device():
 
 
 def page_ml():
-    header("Model Performance", "How well the AI is doing, and why it flags payments",
-           "Precision: of the payments we flagged, how many were really fraud. Recall: of all real fraud, how much we caught.")
-    k = st.columns(4)
-    for col, (t, v, c) in zip(k, [("Accuracy", "97.8%", PURPLE), ("Precision", "94.1%", BLUE), ("Recall", "91.6%", GREEN),
-                                  ("Overall score", "92.8%", AMBER)]):
-        col.markdown(f'<div class="kpi" style="background:linear-gradient({c}22,{c}22),var(--card)">'
-                     f'<div class="kt">{t}</div><div class="kv">{v}</div></div>', unsafe_allow_html=True)
-    a, b = st.columns(2)
-    with a, card("Why was this payment flagged?"):
-        t = df.sort_values("risk", ascending=False).iloc[0]
-        w = contributions(t)
-        st.plotly_chart(style(px.bar(pd.Series(w).sort_values(), orientation="h", color_discrete_sequence=[PURPLE],
-                                     labels={"value": "Risk points added", "index": ""})), width="stretch")
-        st.caption(f"{t.customer}: each bar is how many risk points that reason added (total {t.risk:.0f}).")
-    with b, card("Right vs wrong calls (demo values)"):
-        st.plotly_chart(style(px.imshow([[9420, 130], [95, 355]], text_auto=True, x=["Said legit", "Said fraud"],
-                                        y=["Really legit", "Really fraud"],
-                                        color_continuous_scale="Magma" if DARK else "Purples")), width="stretch")
+    header("Learning Engine", "Measured performance and what the system has learned")
+    flag, truth = df.risk >= 50, df.is_fraud
+    tp = (flag & truth).sum()
+    k = st.columns(3)
+    k[0].metric("Precision", f"{tp / max(flag.sum(), 1):.0%}")
+    k[1].metric("Recall", f"{tp / max(truth.sum(), 1):.0%}")
+    k[2].metric("False alarms marked", db("SELECT COUNT(*) FROM fb WHERE decision=?", (LEGIT,))[0][0])
+    st.caption("Measured on synthetic data with an injected fraud pattern, so it is not evidence of real-world accuracy.")
+    with card("Signal weights: starting versus learned from your feedback"):
+        st.dataframe(pd.DataFrame({"Signal": [NAMES[x] for x in WEIGHTS], "Start": list(WEIGHTS.values()),
+                                   "Now": [round(W[x], 1) for x in WEIGHTS]}), hide_index=True, width="stretch")
+    with card("New patterns: unusual to the ML model but below the review threshold"):
+        html_table(df[(df.s_anomaly == 1) & (df.risk < 50)], TXN_COLS, 10)
 
 
 def page_trends():
@@ -786,127 +605,31 @@ def page_trends():
 
 
 def page_simulator():
-    header("What-If Simulator", "Try a made-up payment and see what the system would do",
-           "Change the options on the left. The result updates instantly.")
+    header("What-If Simulator", "Change one signal and watch the score move")
     a, b = st.columns(2)
     with a, card("Payment details"):
-        amt = st.number_input("Amount ($)", 0.0, 1e6, 5000.0, step=100.0)
-        nd, intl = st.checkbox("From a new device", True), st.checkbox("Sent from overseas", True)
-        ng = st.checkbox("Late at night (12am-5am)")
-        lk = st.checkbox("Beneficiary linked to past fraud")
-        vel = st.slider("Payments made in the last hour", 0, 20, 3)
+        usual = st.number_input("Customer's usual amount (₹)", 100.0, 1e7, 3000.0)
+        amt = st.number_input("This payment (₹)", 0.0, 1e7, 200000.0)
+        vel = st.slider("Payments in the last hour", 1, 10, 3)
+        flags = {k: st.checkbox(NAMES[k], k != "night") for k in ("new_device", "new_payee", "intl", "night", "linked")}
+    s = {"s_amount": float(np.clip((amt / usual - 1.5) / 8, 0, 1)), "s_velocity": min((vel - 1) / 3, 1),
+         "s_anomaly": 0.0, **{f"s_{k}": float(v) for k, v in flags.items()}}
+    pts = points(s, W)
+    total = min(sum(pts.values()), 100)
     with b, card("Result"):
-        s = float(score(amt, nd, intl, ng, vel, lk))
-        st.plotly_chart(gauge(s, 260), width="stretch")
-        st.markdown(f"### {'🚫 Block it' if s >= ss.thr_block else '🔎 Send for review' if s >= ss.thr_review else '✅ Approve'}")
-        bd = pd.Series(contributions(pd.Series(dict(amount=amt, new_device=nd, intl=intl, night=ng, velocity=vel, linked=lk))))
-        st.plotly_chart(style(px.bar(bd[bd > 0].sort_values(), orientation="h", color_discrete_sequence=[PURPLE],
-                                     labels={"value": "Risk points", "index": ""}), 220), width="stretch")
+        st.plotly_chart(gauge(total, 260), width="stretch")
+        st.markdown(f"### {'Block it' if total >= 80 else 'Send for review' if total >= 50 else 'Approve'}")
+        st.dataframe(pd.DataFrame(pts.items(), columns=["Signal", "Points"]), hide_index=True, width="stretch")
+        st.caption("The ML pattern signal is left out of this simulator.")
 
 
 def page_reports():
     header("Reports & Export", "Download data for audits and sharing")
     with card("Summary"):
-        st.write(f"**{len(df):,}** payments · **{(df.risk >= ss.thr_review).sum()}** suspicious · **{(df.status == 'Blocked').sum()}** "
-                 f"blocked · **${df[df.status == 'Blocked'].amount.sum():,.0f}** protected")
-        st.download_button("⬇️ Download full report with decisions and notes (CSV)", df.assign(decision=df.index.map(lambda i: ss.decisions.get(i, "Open")), notes=df.index.map(lambda i: ss.notes.get(i, ""))).to_csv(index=False), "fraud_report.csv", "text/csv")
+        st.write(f"**{len(df):,}** payments · **{(df.risk >= 50).sum()}** suspicious · **{(df.status == 'Blocked').sum()}** "
+                 f"blocked · **₹{df[df.status == 'Blocked'].amount.sum():,.0f}** protected")
+        st.download_button("⬇️ Download full report (CSV)", df.to_csv(index=False), "fraud_report.csv", "text/csv")
         html_table(df.sort_values("time", ascending=False), TXN_COLS, 100, 480)
-
-
-def page_investigate():
-    header("Case Investigation", "One suspicious payment, investigated from start to finish",
-           "Work through the tabs: report, behaviour, connections, timeline, then your decision. The copilot on the right knows this case.")
-    r = pick_case("inv", 25, ss.focus)
-    txt, cls = band(r.risk)
-    t = st.columns([1.1, 1.8, 1.3])
-    with t[0]:
-        st.plotly_chart(gauge(r.risk, 190), width="stretch")
-    with t[1]:
-        st.markdown(f"### {r.txn} <span class='pill {cls}'>{txt}</span>", unsafe_allow_html=True)
-        st.markdown(f"**{r.customer}** paid **${r.amount:,.0f}** to **{r.beneficiary}** ({r.country}, {r.device})")
-        st.caption(f"Why flagged: {r.reason} · Alert priority {r.priority:.0f}/100")
-    with t[2]:
-        act = ("Block the payment and call the customer" if cls == "high" else "Hold for a call-back before releasing"
-               if cls == "med" else "Allow. No action needed")
-        callout(f"<b>Recommended:</b> {act}", {"high": "bad", "med": "warn", "low": "ok"}[cls])
-    left, right = st.columns([2.2, 1.3])
-    with left:
-        t1, t2, t3, t4, t5 = st.tabs(["🧾 AI report", "🧬 Behaviour twin", "🕸️ Connections", "⏱️ Timeline", "✅ Decision"])
-        with t1:
-            st.markdown(report(r))
-            c = pd.Series(contributions(r))
-            c = c[c > 0]
-            st.plotly_chart(style(px.bar(c.sort_values(), orientation="h", color_discrete_sequence=[PURPLE],
-                                         labels={"value": "Risk points", "index": ""}), 260), width="stretch")
-            st.caption(f"Points add up to {c.sum():.0f}. The score is capped at 100. These come from the real scoring formula.")
-        with t2:
-            twin_view(r)
-        with t3:
-            fig, _ = build_graph(r.customer, list(GCOL), 400)
-            st.plotly_chart(fig, width="stretch")
-            rel = related(r)
-            st.caption(f"{len(rel['ip'])} customers share this IP · {len(rel['dev'])} share this device · "
-                       f"{len(rel['ben'])} others paid {r.beneficiary}.")
-        with t4:
-            st.markdown(timeline_html(r), unsafe_allow_html=True)
-        with t5:
-            decide(r, "inv")
-    with right, card("🤖 Investigation copilot", "Knows this case"):
-        assistant(f"inv{r.name}", r)
-
-
-def page_learning():
-    header("Learning Engine", "How investigator decisions improve detection",
-           "Confirm fraud or mark legitimate on the case pages. This page turns those decisions into better settings.")
-    if st.button("🎲 Add 15 simulated decisions (demo only)"):
-        pool = df[df.risk >= ss.thr_review]
-        for i in pool.sample(min(15, len(pool)), random_state=len(ss.decisions)).index:
-            x = df.loc[i]
-            ss.decisions[i] = "Fraud confirmed" if (x.linked or (x.new_device and x.intl)) else "Legitimate"
-        st.rerun()
-    lab = pd.Series({i: v == "Fraud confirmed" for i, v in ss.decisions.items() if v in ("Fraud confirmed", "Legitimate")},
-                    dtype=bool)
-    k = st.columns(4)
-    mini(k[0], "Decisions recorded", len(ss.decisions), PURPLE)
-    mini(k[1], "Confirmed fraud", int(lab.sum()), RED)
-    mini(k[2], "False positives", int((~lab).sum()), AMBER)
-    mini(k[3], "False-positive rate", f"{(~lab).mean() * 100:.0f}%" if len(lab) else "-", BLUE)
-    if lab.nunique() < 2:
-        callout("Record at least one <b>Confirm fraud</b> and one <b>Mark legitimate</b> decision to unlock calibration.", "tip")
-        loop_html()
-        return
-    sig = {"New device": df.new_device, "Overseas payment": df.intl, "Late-night activity": df.night,
-           "Linked to past fraud": df.linked, "Fast payments": df.velocity >= 7, "Large amount": df.amount > 3000}
-    rows = []
-    for name, m in sig.items():
-        hit = lab[m.loc[lab.index].values]
-        rate = hit.mean() * 100 if len(hit) else 0.0
-        rows.append({"signal": name, "cases": len(hit), "rate": rate, "action": "Raise weight" if len(hit) >= 2 and rate >= 70
-                     else "Lower weight" if len(hit) >= 2 and rate <= 30 else "Keep"})
-    rk = df.risk.loc[lab.index]
-
-    def f1(t):
-        p = rk >= t
-        tp, fp, fn = (p & lab).sum(), (p & ~lab).sum(), (~p & lab).sum()
-        return 2 * tp / max(2 * tp + fp + fn, 1)
-    best = max(range(40, 96, 5), key=lambda t: (f1(t), -t))
-    a, b = st.columns(2)
-    with a, card("Which signals predict real fraud?"):
-        html_table(pd.DataFrame(rows), [("signal", "Signal"), ("cases", "Reviewed cases"), ("rate", "Confirmed fraud (%)"),
-                                        ("action", "Suggested change")], 6, 300)
-    with b, card("Threshold calibration"):
-        st.markdown(f"Review threshold now **{ss.thr_review}**, suggested **{best}**")
-        st.caption(f"Agreement with your decisions (F1): now {f1(ss.thr_review):.2f}, suggested {f1(best):.2f}. "
-                   "Based on your decisions this session.")
-        c1, c2 = st.columns(2)
-        if c1.button("Apply suggestion", type="primary", width="stretch"):
-            ss.thr_review, ss.thr_block = best, max(ss.thr_block, best + 10)
-            st.rerun()
-        if c2.button("Reset to 50 / 80", width="stretch"):
-            ss.thr_review, ss.thr_block = 50, 80
-            st.rerun()
-    with st.expander("🔁 How FraudShield keeps learning"):
-        loop_html()
 
 
 # ------------------------------------------------------------------ login + navigation
@@ -951,17 +674,16 @@ PG = {k: st.Page(fn, title=t, icon=i, url_path=k, default=(k == "home")) for k, 
     "ranking": (page_ranking, "Customer Risk Ranking", "🎯"), "behaviour": (page_behaviour, "Customer Behaviour", "👤"),
     "assistant": (page_assistant, "AI Assistant", "🤖"), "cases": (page_cases, "Case Management", "📁"),
     "graph": (page_graph, "Connections", "🕸️"), "device": (page_device, "Devices & IPs", "📱"),
-    "ml": (page_ml, "Model Performance", "🧠"), "trends": (page_trends, "Risk Trends", "📊"),
-    "sim": (page_simulator, "What-If Simulator", "🧪"),
-    "learning": (page_learning, "Learning Engine", "🔁"), "investigate": (page_investigate, "Case Investigation", "🔎"), "reports": (page_reports, "Reports & Export", "📄"),
+    "ml": (page_ml, "Learning Engine", "🧠"), "trends": (page_trends, "Risk Trends", "📊"),
+    "sim": (page_simulator, "What-If Simulator", "🧪"), "reports": (page_reports, "Reports & Export", "📄"),
 }.items()}
 
 nav = st.navigation({
     "Home": [PG["home"]],
     "Monitor": [PG["alerts"], PG["transactions"], PG["map"]],
     "Customers": [PG["ranking"], PG["behaviour"]],
-    "Investigate": [PG["investigate"], PG["assistant"], PG["cases"], PG["graph"], PG["device"]],
-    "AI & Analytics": [PG["ml"], PG["learning"], PG["trends"], PG["sim"]],
+    "Investigate": [PG["assistant"], PG["cases"], PG["graph"], PG["device"]],
+    "AI & Analytics": [PG["ml"], PG["trends"], PG["sim"]],
     "Reports": [PG["reports"]],
 })
 
@@ -973,6 +695,5 @@ with st.sidebar:
         ss.auth = False
         st.rerun()
     st.caption(f"Loaded transactions: {len(df)}")
-    st.caption("Synthetic demo data. Model-performance figures are demo values.")
 
 nav.run()
