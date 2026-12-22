@@ -1,4 +1,3 @@
-"""Run beside your app:  python update_app.py app.py   ->   writes app_updated.py"""
 import sys
 from pathlib import Path
 
