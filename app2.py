@@ -1,6 +1,10 @@
 import hmac
 import re
+import io
 import json
+from html import escape
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Paragraph, SimpleDocTemplate
 import hashlib
 import urllib.request
 import sqlite3
@@ -93,10 +97,10 @@ st.markdown("<style>:root{" + ";".join(f"--{k}:{v}" for k, v in P.items()) + "}"
 
 # ------------------------------------------------------------------ data
 WEIGHTS = {"amount": 25, "new_device": 20, "new_payee": 12, "intl": 15, "night": 8, "velocity": 15,
-           "linked": 25, "anomaly": 10}
+           "linked": 25, "geo": 15, "merchant": 6, "anomaly": 10}
 NAMES = {"amount": "Unusual amount", "new_device": "New device", "new_payee": "New beneficiary",
          "intl": "Overseas payment", "night": "Late-night activity", "velocity": "Rapid payments",
-         "linked": "Shared with other accounts", "anomaly": "Unusual pattern (ML)"}
+         "linked": "Shared with other accounts", "geo": "Country changed within 6 hours", "merchant": "New merchant", "anomaly": "Unusual pattern (ML)"}
 FRAUD, LEGIT = "Confirmed fraud", "Legitimate"
 
 
@@ -170,6 +174,8 @@ def features(d):
             shared[i] |= len(seen[k]) > 1
     x = np.c_[np.log(d.amount / d.usual), d.velocity, d.new_device, d.new_payee, d.intl, d.night]
     a = -IsolationForest(random_state=7, contamination="auto").fit(x).score_samples(x)
+    d["s_geo"] = ((d.country != g.country.shift()) & g.country.shift().notna() & (g.time.diff() < pd.Timedelta("6h"))).astype(float)
+    d["s_merchant"] = ((~d.duplicated(["customer", "merchant"])) & (prior >= 5)).astype(float)
     d["s_amount"] = ((d.amount / d.usual - 1.5) / 8).clip(0, 1)
     d["s_velocity"] = ((d.velocity - 1) / 3).clip(0, 1)
     d["s_linked"] = shared.astype(float)
@@ -186,14 +192,16 @@ def points(r, w):
 def prepare(d, w):
     d = d.copy()
     d["risk"] = sum(w[k] * d[f"s_{k}"] for k in WEIGHTS).clip(0, 100).round(0)
-    d["status"] = np.where(d.risk >= 80, "Blocked", np.where(d.risk >= 50, "Needs review", "Approved"))
-    d["band"] = np.where(d.risk >= 80, "High Risk", np.where(d.risk >= 50, "Suspicious", "Normal"))
+    d["status"] = np.where(d.risk >= 80, "Blocked", np.where(d.risk >= THR, "Needs review", "Approved"))
+    d["band"] = np.where(d.risk >= 80, "High Risk", np.where(d.risk >= THR, "Suspicious", "Normal"))
     d["reason"] = [" + ".join(points(r, w)) or "Normal behaviour" for _, r in d.iterrows()]
     return d
 
 
 W = learned_weights()
-df = prepare(features(load_transactions()), W)
+# each false alarm raises the review threshold by 1 point, up to 65
+THR = min(50 + db("SELECT COUNT(*) FROM fb WHERE decision=?", (LEGIT,))[0][0], 65)
+df = prepare(features(ss.upload if ss.get("upload") is not None else load_transactions()), W)
 
 
 # ------------------------------------------------------------------ helpers
@@ -361,7 +369,7 @@ def assistant(key):
     ss.setdefault(k, [("assistant", "Ask about a customer, for example CUST-10417.")])
     for i, ch in enumerate(["Why is this transaction suspicious?", "Show the last 10 transactions",
                             "Find connected accounts", "Compare current and usual behaviour",
-                            "What should I investigate next?"]):
+                            "What should I investigate next?", "Summarize all evidence for this case"]):
         if st.button(ch, key=f"{key}c{i}", width="stretch"):
             ss[k] += [("user", ch), ("assistant", llm_answer(ch))]
     with st.container(height=260, border=False):
@@ -374,7 +382,7 @@ def assistant(key):
 
 
 def studio(key):
-    a = df[df.risk >= 50].sort_values(["risk", "time"], ascending=False).head(20)
+    a = df[df.risk >= THR].sort_values(["risk", "time"], ascending=False).head(20)
     if a.empty:
         return callout("No payments need review.", "ok")
     sel = st.selectbox("Choose a case to review", a.txn.tolist(), key=f"{key}_sel",
@@ -389,11 +397,12 @@ def studio(key):
     cur = db("SELECT decision FROM fb WHERE txn=?", (sel,))
     if cur:
         callout(f"Saved decision: <b>{cur[0][0]}</b>", "ok")
-    cols = st.columns(2)
+    cols = st.columns(2) if can("admin", "investigator") else []
     for i, val in enumerate([FRAUD, LEGIT, "Escalated", "More info needed"]):
-        if cols[i % 2].button(val, key=f"{key}_{val}", width="stretch"):
+        if cols and cols[i % 2].button(val, key=f"{key}_{val}", width="stretch"):
             sig = ",".join(k for k in WEIGHTS if r[f"s_{k}"] > 0)
             db("INSERT OR REPLACE INTO fb VALUES(?,?,?,datetime('now'),?)", (sel, val, note, sig))
+            audit(val, f"{sel}: {note}")
             st.rerun()
     report = (f"INVESTIGATION REPORT (synthetic data)\n{sel} | {r.customer} | {r.time}\n\n"
               f"Amount: ₹{r.amount:,.0f} (usual ₹{r.usual:,.0f})\nRisk: {r.risk:.0f}/100\n"
@@ -434,13 +443,15 @@ Use the menu on the left to move between sections. Tap **Dark mode** at the bott
     g = [x for _, x in df.set_index("time").resample("3h")][:-1]
     k = st.columns(4)
     with k[0]: kpi("Transactions checked", "💳", f"{len(df):,}", "all payments reviewed", [len(x) for x in g], BLUE)
-    with k[1]: kpi("Suspicious alerts", "⚠️", f"{(df.risk >= 50).sum():,}", "need attention or were blocked",
-                   [(x.risk >= 50).sum() for x in g], RED, good_when_up=False)
+    with k[1]: kpi("Suspicious alerts", "⚠️", f"{(df.risk >= THR).sum():,}", "need attention or were blocked",
+                   [(x.risk >= THR).sum() for x in g], RED, good_when_up=False)
     with k[2]: kpi("Money protected", "🛡️", f"₹{df[df.status == 'Blocked'].amount.sum():,.0f}", "stopped before it left",
                    [x[x.risk >= 80].amount.sum() for x in g], GREEN)
     with k[3]: st.metric("Decisions recorded", db("SELECT COUNT(*) FROM fb")[0][0])
 
+    explorer()
     ai_metrics()
+    live_feed()
     with card("What needs attention now?"):
         hot = df[df.risk >= 80]
         st.markdown(f"- **{hot.customer.nunique()} customers** have critical payments totalling **₹{hot.amount.sum():,.0f}**")
@@ -455,7 +466,7 @@ Use the menu on the left to move between sections. Tap **Dark mode** at the bott
     with b, card("🚨 Needs your attention"):
         top = df[df.status != "Approved"].sort_values("risk", ascending=False)
         html_table(top, [("customer", "Customer"), ("amount", "Amount"), ("reason", "Why flagged"), ("risk", "Risk")], 5, 330)
-        st.page_link(PG["cases"], label="Review all cases", icon="➡️")
+        st.page_link(PG["cases"], PG["board"], label="Review all cases", icon="➡️")
 
     c, d = st.columns([1.2, 1.3])
     with c, card("🧬 Customer to watch"):
@@ -532,9 +543,16 @@ def page_behaviour():
                        past.device_id.mode()[0], f"{past.beneficiary.nunique()} seen before", f"{past.velocity.median():.0f}"],
             "Current": [f"₹{r.amount:,.0f}", r.country, r.device_id, r.beneficiary, str(r.velocity)],
         }).set_index("Behaviour"))
+    st.metric("Behaviour deviation score", f"{deviation(r):.0f}/100", help=", ".join(points(r, W)) or "No signals")
+    st.write(f"Usual hours: {past.time.dt.hour.quantile(.1):.0f}:00 to {past.time.dt.hour.quantile(.9):.0f}:00. "
+             f"Average ₹{past.amount.mean():,.0f}, {len(past) / max(past.time.dt.date.nunique(), 1):.1f} payments per active day. "
+             f"Usual merchants: {', '.join(past.merchant.mode().head(3))}. Latest merchant: {r.merchant}.")
     with card("Amount over time"):
         st.plotly_chart(style(px.scatter(d, x="time", y="amount", color="risk", log_y=True,
                                          color_continuous_scale=[GREEN, AMBER, RED], range_color=[0, 100])), width="stretch")
+    with card("Risk history"):
+        st.line_chart(d.set_index("time").risk)
+    st.write(f"Customer risk: **{level(d.risk.max())}** (highest), 7-day average score {d[d.time > d.time.max() - pd.Timedelta('7D')].risk.mean():.0f}")
     with card("Investigation timeline (24 hours up to the riskiest payment)"):
         for x in d[(d.time <= r.time) & (d.time > r.time - pd.Timedelta("24h"))].tail(8).itertuples():
             st.markdown(f"**{x.time:%d %b %H:%M}** {x.txn}: ₹{x.amount:,.0f} to {x.beneficiary}. {x.reason}")
@@ -553,7 +571,7 @@ def page_cases():
     with a, card("🕵️ Review a case", "In progress"):
         studio("cases")
     with b, card("📋 All open cases"):
-        c = df[df.risk >= 50].sort_values("risk", ascending=False).head(15).copy()
+        c = df[df.risk >= THR].sort_values("risk", ascending=False).head(15).copy()
         saved = dict(db("SELECT txn, decision FROM fb"))
         c["decision"] = [saved.get(t, "Open") for t in c.txn]
         html_table(c, [("customer", "Customer"), ("amount", "Amount"), ("reason", "Why flagged"), ("risk", "Risk"),
@@ -576,18 +594,22 @@ def page_device():
 
 def page_ml():
     header("Learning Engine", "Measured performance and what the system has learned")
-    flag, truth = df.risk >= 50, df.is_fraud
+    flag, truth = df.risk >= THR, df.is_fraud
     tp = (flag & truth).sum()
     k = st.columns(3)
     k[0].metric("Precision", f"{tp / max(flag.sum(), 1):.0%}")
     k[1].metric("Recall", f"{tp / max(truth.sum(), 1):.0%}")
     k[2].metric("False alarms marked", db("SELECT COUNT(*) FROM fb WHERE decision=?", (LEGIT,))[0][0])
     st.caption("Measured on synthetic data with an injected fraud pattern, so it is not evidence of real-world accuracy.")
+    st.metric("Review threshold", THR, help="Starts at 50 and rises with false alarms")
     with card("Signal weights: starting versus learned from your feedback"):
         st.dataframe(pd.DataFrame({"Signal": [NAMES[x] for x in WEIGHTS], "Start": list(WEIGHTS.values()),
                                    "Now": [round(W[x], 1) for x in WEIGHTS]}), hide_index=True, width="stretch")
+    with card("Recurring signal combinations in alerts (for review)"):
+        st.dataframe(df[df.risk >= THR].reason.value_counts().head(8), width="stretch")
+    st.caption(f"Detection version: {MODEL}, review threshold {THR}")
     with card("New patterns: unusual to the ML model but below the review threshold"):
-        html_table(df[(df.s_anomaly == 1) & (df.risk < 50)], TXN_COLS, 10)
+        html_table(df[(df.s_anomaly == 1) & (df.risk < THR)], TXN_COLS, 10)
 
 
 def page_trends():
@@ -612,7 +634,7 @@ def page_simulator():
         vel = st.slider("Payments in the last hour", 1, 10, 3)
         flags = {k: st.checkbox(NAMES[k], k != "night") for k in ("new_device", "new_payee", "intl", "night", "linked")}
     s = {"s_amount": float(np.clip((amt / usual - 1.5) / 8, 0, 1)), "s_velocity": min((vel - 1) / 3, 1),
-         "s_anomaly": 0.0, **{f"s_{k}": float(v) for k, v in flags.items()}}
+         "s_anomaly": 0.0, "s_geo": 0.0, "s_merchant": 0.0, **{f"s_{k}": float(v) for k, v in flags.items()}}
     pts = points(s, W)
     total = min(sum(pts.values()), 100)
     with b, card("Result"):
@@ -625,9 +647,9 @@ def page_simulator():
 def page_reports():
     header("Reports & Export", "Download data for audits and sharing")
     with card("Summary"):
-        st.write(f"**{len(df):,}** payments · **{(df.risk >= 50).sum()}** suspicious · **{(df.status == 'Blocked').sum()}** "
+        st.write(f"**{len(df):,}** payments · **{(df.risk >= THR).sum()}** suspicious · **{(df.status == 'Blocked').sum()}** "
                  f"blocked · **₹{df[df.status == 'Blocked'].amount.sum():,.0f}** protected")
-        st.download_button("⬇️ Download full report (CSV)", df.to_csv(index=False), "fraud_report.csv", "text/csv")
+        st.download_button("⬇️ Download full report (CSV)", df.to_csv(index=False), "fraud_report.csv", "text/csv", disabled=not can("admin", "investigator"))
         html_table(df.sort_values("time", ascending=False), TXN_COLS, 100, 480)
 
 
@@ -654,8 +676,7 @@ def login_page():
                 p = st.text_input("Password", type="password")
                 go_ = st.form_submit_button("Sign in", type="primary", width="stretch")
             if go_:
-                if hmac.compare_digest(u, str(_secret("APP_USER", "admin"))) and \
-                        hmac.compare_digest(p, str(_secret("APP_PASSWORD", "admin123"))):
+                if check_login(u, p):
                     ss.auth = True
                     st.rerun()
                 st.error("Incorrect username or password.")
@@ -693,7 +714,7 @@ def llm_answer(q):
     ids = [cid] + linked_customers(cid)
     cols = ["txn", "time", "customer", "amount", "usual", "country", "device_id", "beneficiary", "ip", "risk", "reason"]
     ev = df[df.customer == cid].sort_values("time").tail(15)[cols].to_csv(index=False)
-    other = df[df.customer.isin(ids[1:]) & (df.risk >= 50)].tail(15)[cols].to_csv(index=False)
+    other = df[df.customer.isin(ids[1:]) & (df.risk >= THR)].tail(15)[cols].to_csv(index=False)
     body = {"model": "claude-haiku-5-5", "max_tokens": 700,
             "system": "You are a fraud investigation assistant. Answer only from the evidence, cite transaction IDs, "
                       "say when evidence is missing, and leave the final decision to the investigator. "
@@ -749,6 +770,12 @@ def page_graph():
                            default=["Device", "Beneficiary", "IP address"])
     with card("Fraud network"):
         ev = st.plotly_chart(network(cust, 560, kinds), width="stretch", on_select="rerun", key="net")
+    for col, label in [("device_id", "device"), ("beneficiary", "beneficiary"), ("ip", "IP address")]:
+        for v in df[df.customer == cust][col].unique():
+            rows = df[df[col] == v]
+            if rows.customer.nunique() > 1:
+                flagged = "includes flagged payments" if rows.risk.max() >= THR else "no flagged payments"
+                st.warning(f"Possible cluster for review: {label} {v} is shared by {rows.customer.nunique()} customers ({flagged}). Records: {', '.join(rows.txn.head(6))}")
     picked = ev.selection.points if ev else []
     if picked and picked[0].get("customdata"):
         node = picked[0]["customdata"]
@@ -757,6 +784,209 @@ def page_graph():
         with card(f"Details: {node}"):
             st.write(f"{rows.customer.nunique()} customers, {len(rows)} payments, highest risk {rows.risk.max():.0f}")
             html_table(rows.sort_values("risk", ascending=False), TXN_COLS, 10)
+
+
+# ------------------------------------------------------------------ report, priority queue, live feed
+BEHAVIOUR = ["geo", "merchant", "amount", "new_device", "new_payee", "intl", "night", "velocity"]
+
+
+def deviation(r):
+    """0 to 100: how far this payment is from the customer's own habits."""
+    return 100 * sum(W[k] * r[f"s_{k}"] for k in BEHAVIOUR) / sum(W[k] for k in BEHAVIOUR)
+
+
+def page_investigate():
+    header("Investigation Report", "Ranked alerts with an automatic evidence summary")
+    q = st.text_input("Search transaction, customer or beneficiary", help="Leave empty to see all alerts")
+    a = df[df.risk >= THR].copy()
+    a["priority"] = (a.risk + 10 * a.s_linked + 2 * np.log10(a.amount)).round(1)
+    if q:
+        a = a[a[["txn", "customer", "beneficiary"]].apply(lambda c: c.str.contains(q, case=False, regex=False)).any(axis=1)]
+    a = a.sort_values("priority", ascending=False).reset_index(drop=True)
+    if a.empty:
+        return callout("No alerts match.", "ok")
+    st.dataframe(a[["priority", "txn", "customer", "amount", "risk", "reason"]].head(15), hide_index=True, width="stretch")
+    t = st.selectbox("Open report", a.txn.tolist())
+    r = a[a.txn == t].iloc[0]
+    ss.focus = r.customer
+    links = linked_customers(r.customer)
+    past = history([r.customer] + links)
+    grade = level(r.risk)
+    report = (f"### AI Investigation Report ({grade})\n**{r.txn}**, {r.customer}, {r.time:%d %b %Y %H:%M}\n\n"
+              f"₹{r.amount:,.0f} to {r.beneficiary} ({r.merchant}); usual payment ₹{r.usual:,.0f}\n\n"
+              f"**Risk** {r.risk:.0f}/100. **Behaviour deviation** {deviation(r):.0f}/100\n\n**Indicators**\n"
+              + "".join(f"- {k}: +{v:.0f}\n" for k, v in points(r, W).items())
+              + f"\n**Linked accounts:** {', '.join(links) or 'none found'}\n\n"
+              f"**Earlier decisions:** {'; '.join(past) or 'none'}\n\n**Recommended next step:** "
+              + ("Hold the payment, contact the customer on a known number and escalate the linked accounts."
+                 if r.risk >= 80 and links else "Verify with the customer before releasing the payment."))
+    st.markdown(report)
+    st.write(f"Account risk for {r.beneficiary}: **{level(df[df.beneficiary == r.beneficiary].risk.max())}**")
+    st.download_button("Download PDF report", pdf_report(report), f"{t}.pdf", disabled=not can("admin", "investigator"))
+    if st.button("Add AI explanation", help="Uses Claude if an API key is set, otherwise rules"):
+        st.markdown(llm_answer(f"Explain why {t} of {r.customer} is suspicious and what to check next"))
+
+
+def live_feed():
+    k = st.columns(2)
+    open_cases = dict(db("SELECT txn, decision FROM fb WHERE decision IN ('Escalated','More info needed')"))
+    k[0].metric("Accounts under investigation", df[df.txn.isin(open_cases)].customer.nunique(),
+                help="Accounts with an escalated or pending case")
+    k[1].metric("New patterns", int(((df.s_anomaly == 1) & (df.risk < THR)).sum()),
+                help="Unusual to the ML model but below the review threshold")
+    with card("Latest suspicious activity"):
+        for x in df[df.risk >= THR].sort_values("time", ascending=False).head(6).itertuples():
+            st.markdown(f"**{x.time:%d %b %H:%M}** {x.txn}, {x.customer}: ₹{x.amount:,.0f}, risk {x.risk:.0f}")
+    if st.button("Open investigation reports", type="primary"):
+        st.switch_page(PG["report"])
+
+
+# ------------------------------------------------------------------ cases, audit, data, roles
+MODEL = "rules-2.0 + IsolationForest"
+STATUSES = ["New", "In Review", "Escalated", "Closed"]
+
+
+def audit(action, detail=""):
+    db("CREATE TABLE IF NOT EXISTS audit(at TEXT, user TEXT, action TEXT, detail TEXT)")
+    db("INSERT INTO audit VALUES(datetime('now'),?,?,?)", (ss.get("user", "?"), action, detail))
+
+
+def can(*roles):
+    return ss.get("role", "admin") in roles
+
+
+def check_login(u, p):
+    users = {str(_secret("APP_USER", "admin")): {"password": str(_secret("APP_PASSWORD", "admin123")), "role": "admin"}}
+    users.update(_secret("USERS", {}) or {})
+    x = users.get(u)
+    if x and hmac.compare_digest(p.encode(), str(x["password"]).encode()):
+        ss.user, ss.role = u, x["role"]
+        audit("login")
+        return True
+    audit("failed login", u)
+    return False
+
+
+def level(score):
+    return "Critical" if score >= 80 else "High" if score >= THR else "Medium" if score >= 25 else "Low"
+
+
+def log_detections():
+    """What fired, at which threshold and version, and when."""
+    with closing(sqlite3.connect("fraud_feedback.db")) as con, con:
+        con.execute("CREATE TABLE IF NOT EXISTS det(txn TEXT, version TEXT, threshold INT, risk REAL, signals TEXT, "
+                    "at TEXT, PRIMARY KEY(txn, version, threshold))")
+        con.executemany("INSERT OR IGNORE INTO det VALUES(?,?,?,?,?,datetime('now'))",
+                        [(r.txn, MODEL, int(THR), r.risk, r.reason) for r in df[df.risk >= THR].itertuples()])
+
+
+def explorer():
+    st.caption("Demonstration figures. Data is synthetic unless you have imported your own file.")
+    with card("Explore records"):
+        a, b, c = st.columns(3)
+        days = a.date_input("Date range", (df.time.min().date(), df.time.max().date()))
+        lv = b.multiselect("Risk level", ["Low", "Medium", "High", "Critical"], default=["High", "Critical"])
+        status = c.multiselect("Status", sorted(df.status.unique()))
+        who = st.text_input("Customer or account ID")
+        v = df[df.risk.map(level).isin(lv)]
+        if len(days) == 2:
+            v = v[v.time.dt.date.between(*days)]
+        if status:
+            v = v[v.status.isin(status)]
+        if who:
+            v = v[v.customer.str.contains(who, case=False, regex=False) | v.beneficiary.str.contains(who, case=False, regex=False)]
+        st.dataframe(v[["txn", "time", "customer", "beneficiary", "amount", "risk", "status", "reason"]],
+                     hide_index=True, width="stretch")
+    x, y, z = st.columns(3)
+    for col, label, key in [(x, "Open alerts", "report"), (y, "Open cases", "board"), (z, "Open trends", "trends")]:
+        if col.button(label, width="stretch"):
+            st.switch_page(PG[key])
+
+
+def page_board():
+    header("Case Board", "Create, assign and track cases")
+    db("CREATE TABLE IF NOT EXISTS cases(customer TEXT PRIMARY KEY, txns TEXT, owner TEXT, priority TEXT, status TEXT, opened TEXT)")
+    st.subheader("Alert groups (one lead per customer)")
+    g = df[df.risk >= THR].groupby("customer").agg(alerts=("txn", "count"), risk=("risk", "max"),
+                                                    amount=("amount", "sum")).sort_values("risk", ascending=False)
+    st.dataframe(g, width="stretch")
+    if len(g) and can("admin", "investigator"):
+        cust = st.selectbox("Customer", g.index.tolist())
+        owner = st.text_input("Assign to", ss.get("user", ""))
+        priority = st.selectbox("Priority", ["Critical", "High", "Medium"])
+        status = st.selectbox("Status", STATUSES)
+        reason = st.text_input("Reason or follow-up action")
+        if st.button("Save case", type="primary"):
+            if not reason:
+                st.error("Enter a reason first.")
+            else:
+                ids = ",".join(df[(df.customer == cust) & (df.risk >= THR)].txn)
+                db("INSERT INTO cases VALUES(?,?,?,?,?,datetime('now')) ON CONFLICT(customer) DO UPDATE SET "
+                   "txns=excluded.txns, owner=excluded.owner, priority=excluded.priority, status=excluded.status",
+                   (cust, ids, owner, priority, status))
+                audit("case " + status, f"{cust}: {reason}")
+                st.rerun()
+    rows = db("SELECT customer, owner, priority, status, CAST(julianday('now')-julianday(opened) AS INT), txns FROM cases")
+    c = pd.DataFrame(rows, columns=["Customer", "Owner", "Priority", "Status", "Age (days)", "Transactions"])
+    st.subheader("Cases, ageing and workload")
+    st.dataframe(c, hide_index=True, width="stretch")
+    if len(c):
+        st.bar_chart(c[c.Status != "Closed"].Owner.value_counts())
+        hist = db("SELECT at, user, action, detail FROM audit WHERE action LIKE 'case %' ORDER BY at DESC")
+        st.dataframe(pd.DataFrame(hist, columns=["When (UTC)", "User", "Action", "Detail"]), hide_index=True)
+
+
+def page_data():
+    header("Data Centre", "Import, validate and check the data source")
+    st.write(f"Source: **{ss.get('source', 'Synthetic demo data')}**, {len(df)} rows, latest record {df.time.max():%d %b %Y %H:%M}")
+    if not can("admin"):
+        return st.info("Only administrators can import data.")
+    need = ["time", "customer", "amount", "country", "device_id", "beneficiary", "ip", "merchant"]
+    f = st.file_uploader("Transactions CSV (synthetic or anonymised). Columns: " + ", ".join(need), type="csv")
+    if f and st.button("Validate and load"):
+        try:
+            d = pd.read_csv(f)
+            missing = [c for c in need if c not in d]
+            if missing:
+                raise ValueError(f"Missing columns: {', '.join(missing)}")
+            d["time"] = pd.to_datetime(d.time, errors="coerce")
+            d["amount"] = pd.to_numeric(d.amount, errors="coerce")
+            bad = d[need].isna().any(axis=1) | (d.amount <= 0)
+            dup = d.duplicated(need)
+            d = d[~bad & ~dup].sort_values("time").reset_index(drop=True)
+            if len(d) < 20:
+                raise ValueError("Fewer than 20 valid rows.")
+            d[need[1:2] + need[3:]] = d[need[1:2] + need[3:]].astype(str)
+            d["txn"] = [f"IMP-{i + 1}" for i in d.index]
+            d["device"] = d.device_id.str.split("-").str[0]
+            for c in ("lat", "lon"):
+                if c not in d:
+                    d[c] = 0.0
+            d["is_fraud"] = False
+            ss.upload, ss.source = d, f.name
+            audit("data import", f"{f.name}: {len(d)} rows, {bad.sum()} invalid, {dup.sum()} duplicates")
+            st.rerun()
+        except Exception as e:
+            st.error(f"Import failed: {e}")
+
+
+def page_audit():
+    header("Audit Trail", "Logins, case actions, decisions and detections")
+    if not can("admin"):
+        return st.info("Only administrators can view the audit trail.")
+    a = pd.DataFrame(db("SELECT at, user, action, detail FROM audit ORDER BY at DESC LIMIT 500"),
+                     columns=["When (UTC)", "User", "Action", "Detail"])
+    st.dataframe(a, hide_index=True, width="stretch")
+    st.subheader("Detection record")
+    st.dataframe(pd.DataFrame(db("SELECT txn, version, threshold, risk, signals, at FROM det ORDER BY at DESC LIMIT 500"),
+                              columns=["Txn", "Version", "Threshold", "Risk", "Signals", "First seen (UTC)"]), hide_index=True)
+
+
+def pdf_report(text):
+    buf = io.BytesIO()
+    body = escape(text.replace("₹", "INR ").replace("*", "").replace("#", ""))
+    SimpleDocTemplate(buf).build([Paragraph(line or "&nbsp;", getSampleStyleSheet()["Normal"]) for line in body.split("\n")])
+    return buf.getvalue()
 
 
 def page_replay():
@@ -783,7 +1013,7 @@ def page_heatmap():
 def ai_metrics():
     n = dict(db("SELECT decision, COUNT(*) FROM fb GROUP BY decision"))
     judged = n.get(FRAUD, 0) + n.get(LEGIT, 0)
-    queue = df[df.risk >= 50]
+    queue = df[df.risk >= THR]
     k = st.columns(3)
     k[0].metric("Alerts with evidence summary", len(queue))
     k[1].metric("Alerts confirmed as fraud", f"{n.get(FRAUD, 0) / judged:.0%}" if judged else "No decisions yet")
@@ -800,16 +1030,17 @@ PG = {k: st.Page(fn, title=t, icon=i, url_path=k, default=(k == "home")) for k, 
     "graph": (page_graph, "Connections", "🕸️"), "device": (page_device, "Devices & IPs", "📱"),
     "ml": (page_ml, "Learning Engine", "🧠"), "trends": (page_trends, "Risk Trends", "📊"),
     "sim": (page_simulator, "What-If Simulator", "🧪"), "reports": (page_reports, "Reports & Export", "📄"),
-    "replay": (page_replay, "Transaction Replay", "⏯️"), "heat": (page_heatmap, "Risk Heatmap", "🔥"),
+    "report": (page_investigate, "Investigation Report", "🕵️"), "board": (page_board, "Case Board", "🗂️"), "data": (page_data, "Data Centre", "📥"),
+    "audit": (page_audit, "Audit Trail", "🧾"), "replay": (page_replay, "Transaction Replay", "⏯️"), "heat": (page_heatmap, "Risk Heatmap", "🔥"),
 }.items()}
 
 nav = st.navigation({
     "Home": [PG["home"]],
     "Monitor": [PG["alerts"], PG["transactions"], PG["map"]],
     "Customers": [PG["ranking"], PG["behaviour"]],
-    "Investigate": [PG["assistant"], PG["cases"], PG["graph"], PG["device"], PG["replay"]],
+    "Investigate": [PG["report"], PG["assistant"], PG["cases"], PG["graph"], PG["device"], PG["replay"]],
     "AI & Analytics": [PG["ml"], PG["trends"], PG["sim"], PG["heat"]],
-    "Reports": [PG["reports"]],
+    "Reports": [PG["reports"], PG["data"], PG["audit"]],
 })
 
 with st.sidebar:
@@ -821,4 +1052,5 @@ with st.sidebar:
         st.rerun()
     st.caption(f"Loaded transactions: {len(df)}")
 
+log_detections()
 nav.run()
