@@ -6,7 +6,7 @@ from pathlib import Path
 from sklearn.ensemble import IsolationForest
 
 
-# Get the project folder automatically
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_FILE = BASE_DIR / "data" / "transactions.csv"
 
@@ -21,14 +21,14 @@ def load_transactions():
 
     df = pd.read_csv(DATA_FILE)
 
-    # Clean column names
+    
     df.columns = (
         df.columns.astype(str)
         .str.strip()
         .str.lower()
     )
 
-    # Map account_id to customer_id
+    
     if "customer_id" not in df.columns:
         if "account_id" in df.columns:
             df["customer_id"] = df["account_id"]
@@ -37,7 +37,7 @@ def load_transactions():
                 "CSV must contain account_id or customer_id"
             )
 
-    # Check required columns
+    
     required_columns = [
         "timestamp",
         "transaction_amount",
@@ -56,7 +56,7 @@ def load_transactions():
             f"Missing CSV columns: {missing_columns}"
         )
 
-    # Clean data types
+    
     df["timestamp"] = pd.to_datetime(
         df["timestamp"],
         errors="coerce"
@@ -98,7 +98,7 @@ def analyse_transactions(df):
 
     df = df.copy()
 
-    # Customer behavioural profiling
+    
     customer_average = df.groupby(
         "customer_id"
     )["transaction_amount"].transform("median")
@@ -111,10 +111,10 @@ def analyse_transactions(df):
         df["transaction_amount"] / customer_average
     )
 
-    # Extract transaction hour
+    
     df["transaction_hour"] = df["timestamp"].dt.hour
 
-    # Prepare machine learning features
+    
     features = df[
         [
             "transaction_amount",
